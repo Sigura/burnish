@@ -133,5 +133,13 @@ def test_container_types():
         "$.servers[0].backup.backup.host")
 
 
+
+def test_union_own_path():
+    @dataclass
+    class A:
+        x: list[int] | dict[str, int]
+
+    err(A, {"x": [1, "b"]}, "$.x")
+
 from _runner import main
 main(globals())
