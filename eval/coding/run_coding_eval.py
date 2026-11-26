@@ -116,8 +116,8 @@ def review(task_prompt: str, code: str, args) -> tuple[str, float]:
     numbered = "\n".join(f"{i:4} {line}" for i, line in enumerate(code.splitlines(), 1))
     body = {"messages": [{"role": "system", "content": REVIEW_SYSTEM},
                          {"role": "user", "content": f"Task: {task_prompt}\n\n{numbered}"}],
-            "max_tokens": 600, "temperature": 0.2, "seed": args.seed,
-            "chat_template_kwargs": {"enable_thinking": False}}
+            "max_tokens": args.review_max_tokens, "temperature": args.review_temperature, "seed": args.seed,
+            "chat_template_kwargs": {"enable_thinking": args.review_think, "thinking": args.review_think}}
     if args.review_model:
         body["model"] = args.review_model
     headers = {"Content-Type": "application/json"}
@@ -225,11 +225,22 @@ def main():
     parser.add_argument("--review-url", help="reviewer endpoint: each attempt's code is reviewed and revised once "
                                              "before the tests run (key: env CODING_EVAL_REVIEW_KEY)")
     parser.add_argument("--review-model", help="reviewer model name for router-mode servers")
+    parser.add_argument("--review-think", action="store_true",
+                        help="reviewer in thinking mode (raise --review-max-tokens; the verdict format is unchanged)")
+    parser.add_argument("--review-max-tokens", type=int, default=600)
+    parser.add_argument("--review-temperature", type=float, default=0.2)
     parser.add_argument("--no-think", action="store_true", help="send chat_template_kwargs.enable_thinking=false")
+    parser.add_argument("--key-file", help="file with the API key for --url (instead of env CODING_EVAL_API_KEY)")
+    parser.add_argument("--review-key-file",
+                        help="file with the API key for --review-url (instead of env CODING_EVAL_REVIEW_KEY)")
     parser.add_argument("--ref", action="store_true", help="check reference solutions instead of querying a model")
     parser.add_argument("--rescore", metavar="RESULT_JSON",
                         help="re-run the current tests on the code stored in a result file (no model calls)")
     args = parser.parse_args()
+    if args.key_file:
+        os.environ["CODING_EVAL_API_KEY"] = Path(args.key_file).read_text().strip()
+    if args.review_key_file:
+        os.environ["CODING_EVAL_REVIEW_KEY"] = Path(args.review_key_file).read_text().strip()
 
     langs = set(args.langs.split(","))
     for lang in langs:
