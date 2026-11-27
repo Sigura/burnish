@@ -233,7 +233,7 @@ def solve(task: dict, args) -> dict:
         capped = choice.get("finish_reason") == "length"
         code = extract_code(reply)
         reviewed = None
-        if code is not None and args.review_url:
+        if code is not None and args.review_url and args.review_when == "always":
             verdict, review_seconds = review(task["prompt"].strip(), code, args)
             reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
             data["_seconds"] += review_seconds
@@ -257,9 +257,17 @@ def solve(task: dict, args) -> dict:
                 checks.append({"stage": stage, "ok": ok, "output": out[-500:]})
                 if ok or rnd == args.feedback_rounds:
                     break
+                note = ""
+                if args.review_url and args.review_when == "ff-fail" and reviewed is None:
+                    verdict, review_seconds = review(f"{task['prompt'].strip()}\n\nA check of this file failed:\n"
+                                                     f"{out[-FEEDBACK_CHARS:]}", code, args)
+                    reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
+                    state["seconds"] += review_seconds
+                    if verdict.rstrip(".").upper() != "OK":
+                        note = f"A reviewer who saw the failure reported:\n```\n{verdict}\n```\n"
                 messages += [{"role": "assistant", "content": reply},
                              {"role": "user", "content": f"Before the tests run, a check of your file failed:\n```\n"
-                                                         f"{out[-FEEDBACK_CHARS:]}\n```\nFix the file if it is wrong "
+                                                         f"{out[-FEEDBACK_CHARS:]}\n```\n{note}Fix the file if it is wrong "
                                                          f"(if the check itself expects the wrong thing, keep the "
                                                          f"behaviour the task asks for) and reply with the corrected "
                                                          f"complete `{task['file']}`."}]
@@ -341,6 +349,8 @@ def main():
                         help="checks before the hidden tests, failures go back to the writer: compile = syntax/compile "
                              "gate; smoke = gate, then one example run the writer plans in a separate call")
     parser.add_argument("--feedback-rounds", type=int, default=2, help="fix turns per attempt for --feedback")
+    parser.add_argument("--review-when", choices=("always", "ff-fail"), default="always",
+                        help="ff-fail: review only when a --feedback check fails; the reviewer also sees the failure")
     parser.add_argument("--no-think", action="store_true", help="send chat_template_kwargs.enable_thinking=false")
     parser.add_argument("--key-file", help="file with the API key for --url (instead of env CODING_EVAL_API_KEY)")
     parser.add_argument("--review-key-file",
@@ -349,6 +359,8 @@ def main():
     parser.add_argument("--rescore", metavar="RESULT_JSON",
                         help="re-run the current tests on the code stored in a result file (no model calls)")
     args = parser.parse_args()
+    if args.review_when == "ff-fail" and (args.feedback == "off" or not args.review_url):
+        parser.error("--review-when ff-fail needs --feedback and --review-url")
     if args.key_file:
         os.environ["CODING_EVAL_API_KEY"] = Path(args.key_file).read_text().strip()
     if args.review_key_file:
