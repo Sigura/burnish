@@ -139,6 +139,11 @@ SMOKE_SYSTEM = (
 )
 
 
+FF_FIX = ("Before the tests run, a check of your file failed:\n```\n{output}\n```\n{note}Fix the file if it is wrong "
+          "(if the check itself expects the wrong thing, keep the behaviour the task asks for) and reply with the "
+          "corrected complete `{file}`.")
+
+
 def run_check(cmd: list[str], work: Path, timeout: int) -> tuple[bool, str]:
     try:
         proc = run_test_cmd(cmd, work, timeout)
@@ -169,15 +174,22 @@ def compile_gate(task: dict, code: str) -> tuple[bool, str]:
 
 def smoke_plan(task: dict, code: str, args) -> tuple[dict | None, float, int]:
     data = chat(args.url, [{"role": "system", "content": SMOKE_SYSTEM},
-                           {"role": "user", "content": f"Task: {task['prompt'].strip()}\n\nFile `{task['file']}`:\n"
-                                                       f"```\n{code}```"}], args)
-    reply = re.sub(r"<think>.*?</think>", "", data["choices"][0]["message"].get("content") or "", flags=re.S)
+                           {"role": "user", "content": smoke_ask(task, code)}], args)
+    tokens = data.get("usage", {}).get("completion_tokens") or 0
+    return parse_smoke_plan(data["choices"][0]["message"].get("content") or ""), data["_seconds"], tokens
+
+
+def smoke_ask(task: dict, code: str) -> str:
+    return f"Task: {task['prompt'].strip()}\n\nFile `{task['file']}`:\n```\n{code}```"
+
+
+def parse_smoke_plan(reply: str) -> dict | None:
+    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.S)
     blocks = re.findall(r"```[^\n]*\n(.*?)```", reply, flags=re.S)
     m = re.search(r"exit:\s*(\d+)", reply)
-    tokens = data.get("usage", {}).get("completion_tokens") or 0
     if len(blocks) < 2 or not blocks[0].strip() or not m:
-        return None, data["_seconds"], tokens
-    return {"cmd": blocks[0].strip(), "stdout": blocks[1], "exit": int(m.group(1))}, data["_seconds"], tokens
+        return None
+    return {"cmd": blocks[0].strip(), "stdout": blocks[1], "exit": int(m.group(1))}
 
 
 def smoke_run(task: dict, code: str, plan: dict) -> tuple[bool, str]:
@@ -266,11 +278,8 @@ def solve(task: dict, args) -> dict:
                     if verdict.rstrip(".").upper() != "OK":
                         note = f"A reviewer who saw the failure reported:\n```\n{verdict}\n```\n"
                 messages += [{"role": "assistant", "content": reply},
-                             {"role": "user", "content": f"Before the tests run, a check of your file failed:\n```\n"
-                                                         f"{out[-FEEDBACK_CHARS:]}\n```\n{note}Fix the file if it is wrong "
-                                                         f"(if the check itself expects the wrong thing, keep the "
-                                                         f"behaviour the task asks for) and reply with the corrected "
-                                                         f"complete `{task['file']}`."}]
+                             {"role": "user", "content": FF_FIX.format(output=out[-FEEDBACK_CHARS:], note=note,
+                                                                       file=task["file"])}]
                 fixed = chat(args.url, messages, args)
                 state["seconds"] += fixed["_seconds"]
                 state["tokens"] += fixed.get("usage", {}).get("completion_tokens") or 0
