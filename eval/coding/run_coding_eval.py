@@ -227,7 +227,8 @@ def fast_feedback(task: dict, code: str, args, state: dict) -> tuple[bool, str, 
 
 def solve(task: dict, args) -> dict:
     prompt = f"{task['prompt'].strip()}\n\nWrite the file `{task['file']}`."
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+    system = SYSTEM + (f"\n\n{Path(args.system_extra).read_text().strip()}" if args.system_extra else "")
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     attempts = []
     for attempt in range(args.attempts):
         try:
@@ -360,6 +361,7 @@ def main():
     parser.add_argument("--feedback-rounds", type=int, default=2, help="fix turns per attempt for --feedback")
     parser.add_argument("--review-when", choices=("always", "ff-fail"), default="always",
                         help="ff-fail: review only when a --feedback check fails; the reviewer also sees the failure")
+    parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
     parser.add_argument("--no-think", action="store_true", help="send chat_template_kwargs.enable_thinking=false")
     parser.add_argument("--key-file", help="file with the API key for --url (instead of env CODING_EVAL_API_KEY)")
     parser.add_argument("--review-key-file",
