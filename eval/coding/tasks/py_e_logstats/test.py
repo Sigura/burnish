@@ -48,5 +48,12 @@ def test_generator_input():
     assert r["counts"]["ERROR"] == 3
 
 
+
+def test_edge_lines():
+    r = summarize(["2026-11-14T10:00:00Z ERROR [api] ", "   ", "2026-02-30T10:02:03Z INFO [app] bad day"])
+    assert r["first_error"] == ""
+    assert r["invalid"] == 1
+    assert r["counts"]["ERROR"] == 1 and r["counts"]["INFO"] == 0
+
 from _runner import main
 main(globals())

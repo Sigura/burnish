@@ -46,13 +46,13 @@ def extract_code(reply: str) -> str | None:
     return blocks[-1] if blocks else None
 
 
-def run_test_cmd(cmd: list[str], work: Path) -> subprocess.CompletedProcess:
+def run_test_cmd(cmd: list[str], work: Path, timeout: int = TEST_TIMEOUT) -> subprocess.CompletedProcess:
     """subprocess.run with the tests in their own process group, killed as a whole afterwards: a timeout alone kills
     only the test runner, and a solution it started kept running (one awk grew to 82 GB)."""
     proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=True)
     try:
-        out, err = proc.communicate(timeout=TEST_TIMEOUT)
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.communicate()
@@ -116,8 +116,8 @@ def review(task_prompt: str, code: str, args) -> tuple[str, float]:
     numbered = "\n".join(f"{i:4} {line}" for i, line in enumerate(code.splitlines(), 1))
     body = {"messages": [{"role": "system", "content": REVIEW_SYSTEM},
                          {"role": "user", "content": f"Task: {task_prompt}\n\n{numbered}"}],
-            "max_tokens": 600, "temperature": 0.2, "seed": args.seed,
-            "chat_template_kwargs": {"enable_thinking": False}}
+            "max_tokens": args.review_max_tokens, "temperature": args.review_temperature, "seed": args.seed,
+            "chat_template_kwargs": {"enable_thinking": args.review_think, "thinking": args.review_think}}
     if args.review_model:
         body["model"] = args.review_model
     headers = {"Content-Type": "application/json"}
@@ -130,9 +130,105 @@ def review(task_prompt: str, code: str, args) -> tuple[str, float]:
     return (data["choices"][0]["message"].get("content") or "").strip(), time.monotonic() - start
 
 
+SMOKE_SYSTEM = (
+    "You get a programming task and a file written for it. Pick one example from the task text (or a simple valid\n"
+    "call it implies) and answer with exactly this and nothing else:\n"
+    "```bash\n<one shell command run in a directory holding only the file; create any input it needs inline>\n```\n"
+    "```\n<the exact stdout (not stderr) the task requires for that command>\n```\n"
+    "exit: <the exit code the task requires>"
+)
+
+
+FF_FIX = ("Before the tests run, a check of your file failed:\n```\n{output}\n```\n{note}Fix the file if it is wrong "
+          "(if the check itself expects the wrong thing, keep the behaviour the task asks for) and reply with the "
+          "corrected complete `{file}`.")
+
+
+def run_check(cmd: list[str], work: Path, timeout: int) -> tuple[bool, str]:
+    try:
+        proc = run_test_cmd(cmd, work, timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {timeout} s"
+    return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+
+
+def compile_gate(task: dict, code: str) -> tuple[bool, str]:
+    """Checks that cannot leak the hidden tests: syntax and compile, plus the module import and shellcheck errors."""
+    lang, name = task["lang"], task["file"]
+    with tempfile.TemporaryDirectory(prefix=f"ff-{task['id']}-") as tmp:
+        work = Path(tmp)
+        (work / name).write_text(code)
+        if lang == "python":
+            steps = [["python3", "-s", "-E", "-m", "py_compile", name],
+                     ["python3", "-s", "-E", "-c", f"import {name.removesuffix('.py')}"]]
+        elif lang == "bash":
+            steps = [["bash", "-n", name]] + ([["shellcheck", "-S", "error", name]] if shutil.which("shellcheck") else [])
+        else:
+            steps = [["kotlinc", name, "-d", "out"]]
+        for cmd in steps:
+            ok, out = run_check(cmd, work, 300 if lang == "kotlin" else 20)
+            if not ok:
+                return False, f"$ {' '.join(cmd)}\n{out}"
+    return True, ""
+
+
+def smoke_plan(task: dict, code: str, args) -> tuple[dict | None, float, int]:
+    data = chat(args.url, [{"role": "system", "content": SMOKE_SYSTEM},
+                           {"role": "user", "content": smoke_ask(task, code)}], args)
+    tokens = data.get("usage", {}).get("completion_tokens") or 0
+    return parse_smoke_plan(data["choices"][0]["message"].get("content") or ""), data["_seconds"], tokens
+
+
+def smoke_ask(task: dict, code: str) -> str:
+    return f"Task: {task['prompt'].strip()}\n\nFile `{task['file']}`:\n```\n{code}```"
+
+
+def parse_smoke_plan(reply: str) -> dict | None:
+    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.S)
+    blocks = re.findall(r"```[^\n]*\n(.*?)```", reply, flags=re.S)
+    m = re.search(r"exit:\s*(\d+)", reply)
+    if len(blocks) < 2 or not blocks[0].strip() or not m:
+        return None
+    return {"cmd": blocks[0].strip(), "stdout": blocks[1], "exit": int(m.group(1))}
+
+
+def smoke_run(task: dict, code: str, plan: dict) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix=f"ff-{task['id']}-") as tmp:
+        work = Path(tmp)
+        (work / task["file"]).write_text(code)
+        (work / task["file"]).chmod(0o755)
+        try:
+            proc = run_test_cmd(["bash", "-c", plan["cmd"]], work, 20)
+        except subprocess.TimeoutExpired:
+            return False, f"$ {plan['cmd']}\ntimed out after 20 s"
+    got, want = proc.stdout.rstrip(), plan["stdout"].rstrip()
+    # whitespace-insensitive: the planner often gets line breaks of its own example wrong (print(a, b) on two lines)
+    if got.split() == want.split() and proc.returncode == plan["exit"]:
+        return True, ""
+    return False, (f"$ {plan['cmd']}\nexpected exit {plan['exit']}, stdout:\n{want}\n"
+                   f"got exit {proc.returncode}, stdout:\n{got}\nstderr:\n{proc.stderr.strip()}")
+
+
+def fast_feedback(task: dict, code: str, args, state: dict) -> tuple[bool, str, str]:
+    """One check round before the hidden tests: the compile gate, then (--feedback smoke) the writer's own example run.
+    The example is planned once per attempt in a separate call, so the writer's context stays as without feedback."""
+    ok, out = compile_gate(task, code)
+    if not ok or args.feedback == "compile" or task["lang"] == "kotlin":
+        return ok, "compile", out
+    if "plan" not in state:
+        state["plan"], seconds, tokens = smoke_plan(task, code, args)
+        state["seconds"] += seconds
+        state["tokens"] += tokens
+    if state["plan"] is None:
+        return True, "smoke", "no usable example plan"
+    ok, out = smoke_run(task, code, state["plan"])
+    return ok, "smoke", out
+
+
 def solve(task: dict, args) -> dict:
     prompt = f"{task['prompt'].strip()}\n\nWrite the file `{task['file']}`."
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+    system = SYSTEM + (f"\n\n{Path(args.system_extra).read_text().strip()}" if args.system_extra else "")
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     attempts = []
     for attempt in range(args.attempts):
         try:
@@ -150,7 +246,7 @@ def solve(task: dict, args) -> dict:
         capped = choice.get("finish_reason") == "length"
         code = extract_code(reply)
         reviewed = None
-        if code is not None and args.review_url:
+        if code is not None and args.review_url and args.review_when == "always":
             verdict, review_seconds = review(task["prompt"].strip(), code, args)
             reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
             data["_seconds"] += review_seconds
@@ -164,6 +260,36 @@ def solve(task: dict, args) -> dict:
                 reply = revised["choices"][0]["message"].get("content") or ""
                 capped = revised["choices"][0].get("finish_reason") == "length"
                 code = extract_code(reply)
+        checks = []
+        if args.feedback != "off":
+            state = {"seconds": 0.0, "tokens": 0}
+            for rnd in range(args.feedback_rounds + 1):
+                if code is None:
+                    break
+                ok, stage, out = fast_feedback(task, code, args, state)
+                checks.append({"stage": stage, "ok": ok, "output": out[-500:]})
+                if ok or rnd == args.feedback_rounds:
+                    break
+                note = ""
+                if args.review_url and args.review_when == "ff-fail" and reviewed is None:
+                    verdict, review_seconds = review(f"{task['prompt'].strip()}\n\nA check of this file failed:\n"
+                                                     f"{out[-FEEDBACK_CHARS:]}", code, args)
+                    reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
+                    state["seconds"] += review_seconds
+                    if verdict.rstrip(".").upper() != "OK":
+                        note = f"A reviewer who saw the failure reported:\n```\n{verdict}\n```\n"
+                messages += [{"role": "assistant", "content": reply},
+                             {"role": "user", "content": FF_FIX.format(output=out[-FEEDBACK_CHARS:], note=note,
+                                                                       file=task["file"])}]
+                fixed = chat(args.url, messages, args)
+                state["seconds"] += fixed["_seconds"]
+                state["tokens"] += fixed.get("usage", {}).get("completion_tokens") or 0
+                reply = fixed["choices"][0]["message"].get("content") or ""
+                capped = fixed["choices"][0].get("finish_reason") == "length"
+                code = extract_code(reply)
+            data["_seconds"] += state["seconds"]
+            data.setdefault("usage", {})["completion_tokens"] = \
+                (data["usage"].get("completion_tokens") or 0) + state["tokens"]
         if code is None:
             passed = False
             output = f"reply cut off at --max-tokens {args.max_tokens}" if capped else "no fenced code block in the reply"
@@ -173,7 +299,7 @@ def solve(task: dict, args) -> dict:
         attempts.append({"passed": passed, "capped": capped, "output": output[-FEEDBACK_CHARS:],
                          "seconds": round(data["_seconds"], 1),
                          "completion_tokens": usage.get("completion_tokens"), "reply": reply,
-                         **({"review": reviewed} if reviewed else {})})
+                         **({"review": reviewed} if reviewed else {}), **({"feedback": checks} if checks else {})})
         if passed:
             break
         messages += [{"role": "assistant", "content": reply},
@@ -225,11 +351,31 @@ def main():
     parser.add_argument("--review-url", help="reviewer endpoint: each attempt's code is reviewed and revised once "
                                              "before the tests run (key: env CODING_EVAL_REVIEW_KEY)")
     parser.add_argument("--review-model", help="reviewer model name for router-mode servers")
+    parser.add_argument("--review-think", action="store_true",
+                        help="reviewer in thinking mode (raise --review-max-tokens; the verdict format is unchanged)")
+    parser.add_argument("--review-max-tokens", type=int, default=600)
+    parser.add_argument("--review-temperature", type=float, default=0.2)
+    parser.add_argument("--feedback", choices=("off", "compile", "smoke"), default="off",
+                        help="checks before the hidden tests, failures go back to the writer: compile = syntax/compile "
+                             "gate; smoke = gate, then one example run the writer plans in a separate call")
+    parser.add_argument("--feedback-rounds", type=int, default=2, help="fix turns per attempt for --feedback")
+    parser.add_argument("--review-when", choices=("always", "ff-fail"), default="always",
+                        help="ff-fail: review only when a --feedback check fails; the reviewer also sees the failure")
+    parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
     parser.add_argument("--no-think", action="store_true", help="send chat_template_kwargs.enable_thinking=false")
+    parser.add_argument("--key-file", help="file with the API key for --url (instead of env CODING_EVAL_API_KEY)")
+    parser.add_argument("--review-key-file",
+                        help="file with the API key for --review-url (instead of env CODING_EVAL_REVIEW_KEY)")
     parser.add_argument("--ref", action="store_true", help="check reference solutions instead of querying a model")
     parser.add_argument("--rescore", metavar="RESULT_JSON",
                         help="re-run the current tests on the code stored in a result file (no model calls)")
     args = parser.parse_args()
+    if args.review_when == "ff-fail" and (args.feedback == "off" or not args.review_url):
+        parser.error("--review-when ff-fail needs --feedback and --review-url")
+    if args.key_file:
+        os.environ["CODING_EVAL_API_KEY"] = Path(args.key_file).read_text().strip()
+    if args.review_key_file:
+        os.environ["CODING_EVAL_REVIEW_KEY"] = Path(args.review_key_file).read_text().strip()
 
     langs = set(args.langs.split(","))
     for lang in langs:

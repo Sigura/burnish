@@ -37,6 +37,12 @@ fun main() {
         c["n"] = null
         eq(true, "n" in c); eq(1, c.size)
     }
+    check("null values evict and update") {
+        val evicted = mutableListOf<Pair<String, String?>>()
+        val c = LruCache<String, String?>(1) { k, v -> evicted.add(k to v) }
+        c["n"] = null; c["n"] = null; c["m"] = "x"
+        eq(listOf<Pair<String, String?>>("n" to null), evicted); eq(listOf("m"), c.keys())
+    }
     check("capacity one") {
         val c = LruCache<Int, Int>(1)
         c[1] = 1; c[2] = 2

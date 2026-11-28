@@ -40,5 +40,11 @@ def test_errors():
     raises(ValueError, unflatten, {"a.b": 2, "a": 1})
 
 
+
+def test_more_conflicts():
+    assert flatten({}) == {}
+    for flat in ({"a.0": 1, "a": 2}, {"a": {}, "a.b": 1}, {"a": [], "a.0": 1}, {"a.0": 1, "a.0.b": 2}):
+        raises(ValueError, unflatten, flat)
+
 from _runner import main
 main(globals())
