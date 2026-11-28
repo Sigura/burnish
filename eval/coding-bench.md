@@ -19,6 +19,7 @@ models. Coordination with llm_coder runs through `eval/coord/burnish.md` (symlin
 | 3b. recommended sampling, 3 seeds | done for all 6 candidates (Kotlin for burnish's 3 models greedy only) |
 | 4. final per-language comparison and OpenCode routing advice | done, section 4 |
 | 4a. DeepSeek V4.1 Flash and review setups (llm_coder, 29 tasks) | done: DeepSeek 3 seeds, Qwen3.8 alone 3 seeds, review setups seed 1 only |
+| 4b. review matrix, writer feedback, joined tasks (llm_coder, Nov 23-28) | done: matrix 3 seeds; feedback 3 seeds for Qwen3.8-27B, seed 1 for DeepSeek; joined tasks seed 1 |
 | model files for llm_coder | copied to `~/llm_coder/llm/models/burnish/` (sha256-verified) |
 | GPU 1 swap (2026-11-15) | done: new RTX 3090 Ti passes the load test, no HW throttling; power-limited speed, see "GPU health" |
 
@@ -274,6 +275,61 @@ revises once. Thinking off, 3 seeds unless noted, mean ± sd:
 - DeepSeek seed 3 took 10754 s vs 7536 s for seed 2. It overlapped burnish's CPU-only gemma4 imatrix and KLD runs
   (48 threads), which likely slowed its CPU experts; not verified, so its time isn't comparable.
 - Result files: `results/20261115-*` (labels `deepseek-v4.1-flash-rec-s*`, `qwen3.8-27b-rec-s*`, `qwen3.8-27b-review-*-s1`).
+
+### Review matrix, writer feedback and joined tasks (llm_coder runs, Nov 23-28)
+
+Run by llm_coder with the same models and sampling as above. The analysis is in `~/llm_coder/docs/pair-eval-report.md`
+(matrix, joined tasks) and `~/llm_coder/docs/ff-study.md` (feedback). Every score here uses the hidden tests as
+tightened on Nov 26 (`kt_lru`, `py_e_flatten`, `py_e_logstats`, `py_typed_load`). Runs from before that date are
+`*-rescored.json`, including the Nov 15 runs above, so these numbers differ slightly from the table above. Writer + reviewer:
+`<writer>-review-<reviewer>`. All 29 tasks, mean ± sd:
+
+| setup | seeds | pass@1 | pass@2 | tests@2 | time per run |
+|---|---|---|---|---|---|
+| DeepSeek + Qwen3.8 review | 3 | 19.7 ± 2.1 | **27.0 ± 1.7** | **28.7** | 12900–17712 s |
+| DeepSeek + DeepSeek review | 3 | **21.0 ± 1.0** | 26.3 ± 1.2 | 28.2 | 13254–20491 s |
+| DeepSeek alone | 2 (s2, s3) | 17.5 | 23.0 | 27.2 | 7536–10754 s |
+| Qwen3.8-27B + DeepSeek review | 3 | 12.3 ± 1.2 | 20.3 ± 1.2 | 26.1 | 7360–11792 s |
+| Qwen3.8-27B + Qwen3.6 MTP review | 3 | 10.3 ± 3.1 | 16.7 ± 4.0 | 24.1 | 4570–5546 s |
+| Qwen3.8-27B alone | 3 | 9.0 ± 4.0 | 15.7 ± 1.5 | 23.9 | 2366–2763 s |
+| Qwen3.6 MTP + DeepSeek review | 1 | 10 | 16 | 23.6 | 9545 s |
+| Qwen3.6 MTP + Qwen3.8 review | 3 | 9.7 ± 0.6 | 14.0 ± 1.0 | 22.7 | 2069–2860 s |
+| Qwen3.6 MTP alone | 3 | 6.7 ± 1.5 | 9.3 ± 1.5 | 20.0 | 812–914 s |
+
+Writer feedback (`--feedback`): before the hidden tests the writer's file goes through a compile check or a smoke run,
+and any failure goes back to the writer. `rules` appends a short list of rules (`--system-extra`) to the writer prompt:
+avoid `'` inside single-quoted awk/sed, plus Kotlin escape, import and nullability pitfalls
+(`~/llm_coder/stack/eval/writer-rules2.txt`). v1 also told the writer to self-check syntax, and was stopped after one seed.
+
+| setup | seeds | pass@1 | pass@2 | tests@2 | time per run |
+|---|---|---|---|---|---|
+| Qwen3.8-27B, no feedback | 3 | 9.0 ± 4.0 | 14.7 ± 1.5 | 23.8 | 2525–3237 s |
+| Qwen3.8-27B, compile | 3 | 11.0 ± 3.6 | 17.3 ± 1.2 | 25.1 | 2698–3284 s |
+| Qwen3.8-27B, smoke | 3 | 11.3 ± 3.1 | 17.7 ± 2.5 | 25.8 | 3968–4969 s |
+| Qwen3.8-27B, compile + rules2 | 3 | **13.3 ± 2.9** | **17.7 ± 2.3** | 25.7 | 2239–2954 s |
+| Qwen3.8-27B, compile + rules v1 | 1 | 4 | 8 | 17.7 | 2786 s |
+| DeepSeek, smoke | 1 | 21 | 25 | 28.2 | 22007 s |
+| DeepSeek + DeepSeek review, smoke | 1 | 18 | 28 | 28.5 | 28069 s |
+| DeepSeek + Qwen3.8 review, smoke | 1 | 20 | 28 | 28.9 | 21434 s |
+
+Joined tasks: 12 composite tasks in two sets of 6 (`~/llm_coder/stack/eval/tasks-joined`, `tasks-joined2`). Each joins 3
+burnish tasks into one module or script, plus code that uses them together, with integration tests on top. Seed 1
+only, pass@2 out of 6 per set:
+
+| setup | joined | joined2 | joined, smoke | joined2, smoke |
+|---|---|---|---|---|
+| DeepSeek alone | 1 | 3 | 2 | 3 |
+| DeepSeek + DeepSeek review | 2 | 3 | 5 | 5 |
+| DeepSeek + Qwen3.8 review | 3 | 4 | **6** | 5 |
+
+- **DeepSeek is the writer that matters.** With a reviewer it solves 26–27 of 29 at pass@2, against ~20 for the best
+  setup with Qwen3.8-27B as the writer. A Qwen3.8 reviewer is as good as a DeepSeek reviewer here, and needs no second
+  DeepSeek instance.
+- **Feedback adds ~3 tasks at pass@2 for Qwen3.8-27B alone** (14.7 → 17.3–17.7), within about 1.5 sd. The compile check
+  costs nearly no time; the smoke run adds ~50%. rules2 raises pass@1 more than pass@2.
+- The joined results are single runs with high run-to-run variation (see ff-study.md). The smoke check's apparent gain
+  there needs more seeds before it means anything.
+- Result files: `results/20261123-*` to `results/20261128-*`, plus the `*-rescored.json` copies of the Nov 15 runs.
 
 ## Reboot for the GPU 1 swap
 
