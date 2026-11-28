@@ -3,9 +3,10 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import httpx
 from loguru import logger
 
-from burnish.config import EngineConfig
+from burnish.config import EngineConfig, LocalServerConfig
 from burnish.models import ModelError, ModelStore
 from burnish.selector import Selection, query_gpu_free_mb
 
@@ -167,3 +168,48 @@ class LlamaEngine:
             self._key = None
             self._vram = None
             gc.collect()
+
+
+class ServerEngine:
+    """The local model behind an OpenAI-compatible server that runs on its own, so loading and VRAM aren't ours."""
+
+    def __init__(self, cfg: LocalServerConfig, transport: httpx.BaseTransport | None = None):
+        self.cfg = cfg
+        self.http = httpx.Client(base_url=cfg.url, timeout=cfg.timeout_seconds, transport=transport)
+
+    def supports_gpu(self) -> bool:
+        return True
+
+    def is_pulled(self, model: str) -> bool:
+        return True
+
+    def installed(self) -> set[str]:
+        return {self.cfg.model}
+
+    def vram_mb(self, gpu: int) -> int:
+        return 0
+
+    def chat(self, selection: Selection, system: str, user: str, max_tokens: int) -> Reply:
+        body = {
+            "model": selection.model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "temperature": 0,
+            "seed": 0,
+            "max_tokens": max_tokens,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        try:
+            response = self.http.post("/v1/chat/completions", json=body)
+        except httpx.HTTPError as e:
+            raise EngineError(f"{selection.model} unreachable at {self.cfg.url}: {e}") from e
+        if response.status_code != 200:
+            raise EngineError(f"{self.cfg.url} returned {response.status_code}: {response.text[:300]}")
+        try:
+            choice = response.json()["choices"][0]
+            content = choice["message"]["content"] or ""
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            raise EngineError(f"{self.cfg.url} sent an unexpected answer: {response.text[:300]}") from e
+        return Reply(content, choice.get("finish_reason") == "length")
+
+    def unload(self) -> None:
+        pass

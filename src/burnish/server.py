@@ -9,11 +9,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from burnish.config import Config, load_config, setup_logging
 from burnish.deepseek import DeepSeekClient, load_key
-from burnish.engine import LlamaEngine
+from burnish.engine import LlamaEngine, ServerEngine
 from burnish.languagetool import LanguageToolClient, LanguageToolError
 from burnish.models import ModelStore
 from burnish.pipeline import Pipeline, ServiceError
-from burnish.selector import ModelSelector, query_free_vram_mb
+from burnish.selector import ModelSelector, ServerSelector, query_free_vram_mb
 
 
 class RefineRequest(BaseModel):
@@ -40,15 +40,18 @@ class SummarizeResponse(BaseModel):
 
 
 def build_pipeline(cfg: Config) -> Pipeline:
-    engine = LlamaEngine(cfg.engine, ModelStore(cfg))
     lt = LanguageToolClient(cfg.languagetool)
+    key = load_key(cfg.deepseek) if cfg.deepseek.enabled else None
+    remote = DeepSeekClient(cfg.deepseek, key) if key else None
+    logger.info("DeepSeek: {}", remote.name if remote else "off" if not cfg.deepseek.enabled else "no key")
+    if cfg.local_server.url:
+        logger.info("local model: {} at {}", cfg.local_server.model, cfg.local_server.url)
+        return Pipeline(cfg, ServerEngine(cfg.local_server), lt, ServerSelector(cfg.local_server.model), remote)
+    engine = LlamaEngine(cfg.engine, ModelStore(cfg))
     gpu = engine.supports_gpu()
     if not gpu:
         logger.warning("llama.cpp was built without GPU support; using the CPU tier")
     free_vram = query_free_vram_mb if gpu else (lambda: None)
-    key = load_key(cfg.deepseek) if cfg.deepseek.enabled else None
-    remote = DeepSeekClient(cfg.deepseek, key) if key else None
-    logger.info("DeepSeek: {}", remote.name if remote else "off" if not cfg.deepseek.enabled else "no key")
     return Pipeline(cfg, engine, lt, ModelSelector(cfg.selection, engine.vram_mb, free_vram), remote)
 
 

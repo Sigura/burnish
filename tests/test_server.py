@@ -1,7 +1,10 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from burnish.server import create_app
+from burnish.config import load_config
+from burnish.engine import ServerEngine
+from burnish.selector import ServerSelector
+from burnish.server import build_pipeline, create_app
 
 
 @pytest.fixture
@@ -50,3 +53,22 @@ def test_health_reports_each_service(client, harness):
 def test_unload_frees_the_local_model(client, harness):
     assert client.post("/unload").status_code == 200
     assert harness.engine.unloaded is True
+
+
+def test_local_server_replaces_the_in_process_model(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    path = tmp_path / "config.toml"
+    path.write_text('[local_server]\nurl = "http://127.0.0.1:8091/"\nmodel = "qwen3.6-35b-a3b"\n[deepseek]\nenabled = false\n')
+    pipe = build_pipeline(load_config(path))
+    assert isinstance(pipe.llm, ServerEngine)
+    assert pipe.llm.cfg.url == "http://127.0.0.1:8091"
+    assert isinstance(pipe.selector, ServerSelector)
+    selection = pipe.selector.select()
+    assert (selection.model, selection.on_gpu) == ("qwen3.6-35b-a3b", True)
+
+
+def test_local_server_needs_a_model(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[local_server]\nurl = "http://127.0.0.1:8091"\n')
+    with pytest.raises(ValueError, match="without a model"):
+        load_config(path)

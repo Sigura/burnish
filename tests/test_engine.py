@@ -1,8 +1,11 @@
+import json
 from dataclasses import replace
 
+import httpx
 import pytest
 
-from burnish.engine import EngineError, LlamaEngine, no_think_formatter
+from burnish.config import LocalServerConfig
+from burnish.engine import EngineError, LlamaEngine, Reply, ServerEngine, no_think_formatter
 from burnish.models import ModelStore
 from burnish.selector import Selection
 
@@ -215,3 +218,50 @@ def test_moving_to_another_gpu_reloads(setup):
     assert len(setup.loads) == 2
     assert setup.llamas[0].closed is True
     assert setup.engine.vram_mb(2) == 5000 and setup.engine.vram_mb(1) == 0
+
+
+class FakeServer:
+    def __init__(self):
+        self.requests = []
+        self.reply = {"choices": [{"message": {"content": "Fixed."}, "finish_reason": "stop"}]}
+        self.status = 200
+        self.down = False
+
+    def __call__(self, request):
+        if self.down:
+            raise httpx.ConnectError("down")
+        self.requests.append(json.loads(request.content))
+        return httpx.Response(self.status, json=self.reply)
+
+
+def server_engine(fake):
+    cfg = LocalServerConfig("http://127.0.0.1:8091", "qwen3.6-35b-a3b", 5)
+    return ServerEngine(cfg, transport=httpx.MockTransport(fake))
+
+
+def test_server_engine_sends_a_no_thinking_chat_to_the_selected_model():
+    fake = FakeServer()
+    reply = server_engine(fake).chat(Selection("qwen3.6-35b-a3b", 0, True), "sys", "user", 100)
+    assert reply == Reply("Fixed.", False)
+    body = fake.requests[0]
+    assert body["model"] == "qwen3.6-35b-a3b"
+    assert body["messages"] == [{"role": "system", "content": "sys"}, {"role": "user", "content": "user"}]
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert (body["temperature"], body["max_tokens"]) == (0, 100)
+
+
+def test_server_engine_reports_truncation():
+    fake = FakeServer()
+    fake.reply = {"choices": [{"message": {"content": "Cut"}, "finish_reason": "length"}]}
+    assert server_engine(fake).chat(Selection("m", 0, True), "s", "u", 10).truncated
+
+
+@pytest.mark.parametrize("problem", ["down", "status", "garbage"])
+def test_server_engine_failures_are_engine_errors(problem):
+    fake = FakeServer()
+    fake.down = problem == "down"
+    fake.status = 500 if problem == "status" else 200
+    if problem == "garbage":
+        fake.reply = {"unexpected": True}
+    with pytest.raises(EngineError):
+        server_engine(fake).chat(Selection("m", 0, True), "s", "u", 10)

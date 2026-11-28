@@ -65,6 +65,13 @@ class DeepSeekConfig:
 
 
 @dataclass(frozen=True)
+class LocalServerConfig:
+    url: str
+    model: str
+    timeout_seconds: float
+
+
+@dataclass(frozen=True)
 class Tier:
     model: str
     keep_alive_seconds: float
@@ -101,6 +108,7 @@ class Config:
     selection: SelectionConfig
     hotkey: HotkeyConfig
     deepseek: DeepSeekConfig
+    local_server: LocalServerConfig
 
     def all_models(self) -> list[str]:
         tiers = (*self.selection.gpu_tiers, self.selection.cpu)
@@ -152,10 +160,13 @@ def _build(raw: dict) -> Config:
         ),
         hotkey=HotkeyConfig(**{**hotkey, "terminal_classes": tuple(hotkey["terminal_classes"])}),
         deepseek=DeepSeekConfig(**{**raw["deepseek"], "key_file": Path(raw["deepseek"]["key_file"]).expanduser()}),
+        local_server=LocalServerConfig(**{**raw["local_server"], "url": raw["local_server"]["url"].rstrip("/")}),
     )
     unknown = set(cfg.all_models()) - set(models)
     if unknown:
         raise ValueError(f"Models used in [selection] have no [models] entry: {sorted(unknown)}")
+    if cfg.local_server.url and not cfg.local_server.model:
+        raise ValueError("[local_server] url is set without a model")
     if cfg.hotkey.x11_keystrokes not in ("xdotool", "ydotool"):
         raise ValueError(f"[hotkey] x11_keystrokes must be xdotool or ydotool, got {cfg.hotkey.x11_keystrokes!r}")
     return cfg

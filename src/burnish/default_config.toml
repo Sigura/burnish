@@ -61,6 +61,14 @@ timeout_seconds = 60
 retry_after_seconds = 300
 key_file = "~/.config/deepseek/api_key"
 
+# An OpenAI-compatible server (llama-server, vLLM, ...) already running a model, e.g. one shared with
+# other apps. With url set it replaces the local model and [selection]: nothing is loaded in-process.
+# DeepSeek stays the fallback when the server fails.
+[local_server]
+url = ""
+model = ""
+timeout_seconds = 180
+
 [languagetool]
 url = "http://127.0.0.1:8081"
 language = "en-US"
