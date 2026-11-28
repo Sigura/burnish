@@ -139,6 +139,14 @@ SMOKE_SYSTEM = (
 )
 
 
+SMOKE_JUDGE_SYSTEM = (
+    "You get a programming task, a shell command run against a file written for it, the stdout and exit code\n"
+    "predicted before the run, and what the file actually printed. Decide from the task text alone which one is\n"
+    "wrong. Answer with one word: CODE if the actual result breaks the task, EXPECTATION if the prediction does\n"
+    "(or both are acceptable)."
+)
+
+
 FF_FIX = ("Before the tests run, a check of your file failed:\n```\n{output}\n```\n{note}Fix the file if it is wrong "
           "(if the check itself expects the wrong thing, keep the behaviour the task asks for) and reply with the "
           "corrected complete `{file}`.")
@@ -209,6 +217,16 @@ def smoke_run(task: dict, code: str, plan: dict) -> tuple[bool, str]:
                    f"got exit {proc.returncode}, stdout:\n{got}\nstderr:\n{proc.stderr.strip()}")
 
 
+def smoke_judge(task: dict, out: str, args) -> tuple[bool, float, int]:
+    """True when the judge blames the code, i.e. the mismatch should go back to the writer."""
+    data = chat(args.url, [{"role": "system", "content": SMOKE_JUDGE_SYSTEM},
+                           {"role": "user", "content": f"Task: {task['prompt'].strip()}\n\nRun:\n```\n{out}\n```"}],
+                args)
+    tokens = data.get("usage", {}).get("completion_tokens") or 0
+    reply = re.sub(r"<think>.*?</think>", "", data["choices"][0]["message"].get("content") or "", flags=re.S)
+    return "EXPECTATION" not in reply.upper(), data["_seconds"], tokens
+
+
 def fast_feedback(task: dict, code: str, args, state: dict) -> tuple[bool, str, str]:
     """One check round before the hidden tests: the compile gate, then (--feedback smoke) the writer's own example run.
     The example is planned once per attempt in a separate call, so the writer's context stays as without feedback."""
@@ -222,6 +240,12 @@ def fast_feedback(task: dict, code: str, args, state: dict) -> tuple[bool, str, 
     if state["plan"] is None:
         return True, "smoke", "no usable example plan"
     ok, out = smoke_run(task, code, state["plan"])
+    if not ok and args.feedback == "smoke-judged":
+        code_wrong, seconds, tokens = smoke_judge(task, out, args)
+        state["seconds"] += seconds
+        state["tokens"] += tokens
+        if not code_wrong:
+            return True, "smoke", f"judge: expectation wrong\n{out}"
     return ok, "smoke", out
 
 
@@ -355,9 +379,11 @@ def main():
                         help="reviewer in thinking mode (raise --review-max-tokens; the verdict format is unchanged)")
     parser.add_argument("--review-max-tokens", type=int, default=600)
     parser.add_argument("--review-temperature", type=float, default=0.2)
-    parser.add_argument("--feedback", choices=("off", "compile", "smoke"), default="off",
+    parser.add_argument("--feedback", choices=("off", "compile", "smoke", "smoke-judged"), default="off",
                         help="checks before the hidden tests, failures go back to the writer: compile = syntax/compile "
-                             "gate; smoke = gate, then one example run the writer plans in a separate call")
+                             "gate; smoke = gate, then one example run the writer plans in a separate call; smoke-judged = "
+                             "smoke, but a separate call decides from the task text whether a mismatch is the code's "
+                             "fault, and only then it goes back to the writer")
     parser.add_argument("--feedback-rounds", type=int, default=2, help="fix turns per attempt for --feedback")
     parser.add_argument("--review-when", choices=("always", "ff-fail"), default="always",
                         help="ff-fail: review only when a --feedback check fails; the reviewer also sees the failure")
