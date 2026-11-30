@@ -249,6 +249,39 @@ def fast_feedback(task: dict, code: str, args, state: dict) -> tuple[bool, str, 
     return ok, "smoke", out
 
 
+def check_and_fix(task: dict, code, reply: str, capped: bool, messages: list[dict], data: dict, reviewed, args):
+    checks = []
+    state = {"seconds": 0.0, "tokens": 0}
+    for rnd in range(args.feedback_rounds + 1):
+        if code is None:
+            break
+        ok, stage, out = fast_feedback(task, code, args, state)
+        checks.append({"stage": stage, "ok": ok, "output": out[-500:]})
+        if ok or rnd == args.feedback_rounds:
+            break
+        note = ""
+        if args.review_url and args.review_when == "ff-fail" and reviewed is None:
+            verdict, review_seconds = review(f"{task['prompt'].strip()}\n\nA check of this file failed:\n"
+                                             f"{out[-FEEDBACK_CHARS:]}", code, args)
+            reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
+            state["seconds"] += review_seconds
+            if verdict.rstrip(".").upper() != "OK":
+                note = f"A reviewer who saw the failure reported:\n```\n{verdict}\n```\n"
+        messages += [{"role": "assistant", "content": reply},
+                     {"role": "user", "content": FF_FIX.format(output=out[-FEEDBACK_CHARS:], note=note,
+                                                               file=task["file"])}]
+        fixed = chat(args.url, messages, args)
+        state["seconds"] += fixed["_seconds"]
+        state["tokens"] += fixed.get("usage", {}).get("completion_tokens") or 0
+        reply = fixed["choices"][0]["message"].get("content") or ""
+        capped = fixed["choices"][0].get("finish_reason") == "length"
+        code = extract_code(reply)
+    data["_seconds"] += state["seconds"]
+    data.setdefault("usage", {})["completion_tokens"] = \
+        (data["usage"].get("completion_tokens") or 0) + state["tokens"]
+    return code, reply, capped, reviewed, checks
+
+
 def solve(task: dict, args) -> dict:
     prompt = f"{task['prompt'].strip()}\n\nWrite the file `{task['file']}`."
     system = SYSTEM + (f"\n\n{Path(args.system_extra).read_text().strip()}" if args.system_extra else "")
@@ -270,6 +303,10 @@ def solve(task: dict, args) -> dict:
         capped = choice.get("finish_reason") == "length"
         code = extract_code(reply)
         reviewed = None
+        draft_checks = []
+        if args.feedback_before_review and code is not None:
+            code, reply, capped, reviewed, draft_checks = check_and_fix(task, code, reply, capped, messages, data,
+                                                                        reviewed, args)
         if code is not None and args.review_url and args.review_when == "always":
             verdict, review_seconds = review(task["prompt"].strip(), code, args)
             reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
@@ -286,34 +323,8 @@ def solve(task: dict, args) -> dict:
                 code = extract_code(reply)
         checks = []
         if args.feedback != "off":
-            state = {"seconds": 0.0, "tokens": 0}
-            for rnd in range(args.feedback_rounds + 1):
-                if code is None:
-                    break
-                ok, stage, out = fast_feedback(task, code, args, state)
-                checks.append({"stage": stage, "ok": ok, "output": out[-500:]})
-                if ok or rnd == args.feedback_rounds:
-                    break
-                note = ""
-                if args.review_url and args.review_when == "ff-fail" and reviewed is None:
-                    verdict, review_seconds = review(f"{task['prompt'].strip()}\n\nA check of this file failed:\n"
-                                                     f"{out[-FEEDBACK_CHARS:]}", code, args)
-                    reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
-                    state["seconds"] += review_seconds
-                    if verdict.rstrip(".").upper() != "OK":
-                        note = f"A reviewer who saw the failure reported:\n```\n{verdict}\n```\n"
-                messages += [{"role": "assistant", "content": reply},
-                             {"role": "user", "content": FF_FIX.format(output=out[-FEEDBACK_CHARS:], note=note,
-                                                                       file=task["file"])}]
-                fixed = chat(args.url, messages, args)
-                state["seconds"] += fixed["_seconds"]
-                state["tokens"] += fixed.get("usage", {}).get("completion_tokens") or 0
-                reply = fixed["choices"][0]["message"].get("content") or ""
-                capped = fixed["choices"][0].get("finish_reason") == "length"
-                code = extract_code(reply)
-            data["_seconds"] += state["seconds"]
-            data.setdefault("usage", {})["completion_tokens"] = \
-                (data["usage"].get("completion_tokens") or 0) + state["tokens"]
+            code, reply, capped, reviewed, checks = check_and_fix(task, code, reply, capped, messages, data, reviewed,
+                                                                  args)
         if code is None:
             passed = False
             output = f"reply cut off at --max-tokens {args.max_tokens}" if capped else "no fenced code block in the reply"
@@ -323,7 +334,8 @@ def solve(task: dict, args) -> dict:
         attempts.append({"passed": passed, "capped": capped, "output": output[-FEEDBACK_CHARS:],
                          "seconds": round(data["_seconds"], 1),
                          "completion_tokens": usage.get("completion_tokens"), "reply": reply,
-                         **({"review": reviewed} if reviewed else {}), **({"feedback": checks} if checks else {})})
+                         **({"review": reviewed} if reviewed else {}), **({"feedback": checks} if checks else {}),
+                         **({"feedback_draft": draft_checks} if draft_checks else {})})
         if passed:
             break
         messages += [{"role": "assistant", "content": reply},
@@ -385,6 +397,9 @@ def main():
                              "smoke, but a separate call decides from the task text whether a mismatch is the code's "
                              "fault, and only then it goes back to the writer")
     parser.add_argument("--feedback-rounds", type=int, default=2, help="fix turns per attempt for --feedback")
+    parser.add_argument("--feedback-before-review", action="store_true",
+                        help="also run the --feedback checks (and fix turns) on the draft before the review, so the "
+                             "reviewer sees a file that passed them; recorded as feedback_draft")
     parser.add_argument("--review-when", choices=("always", "ff-fail"), default="always",
                         help="ff-fail: review only when a --feedback check fails; the reviewer also sees the failure")
     parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
@@ -398,6 +413,8 @@ def main():
     args = parser.parse_args()
     if args.review_when == "ff-fail" and (args.feedback == "off" or not args.review_url):
         parser.error("--review-when ff-fail needs --feedback and --review-url")
+    if args.feedback_before_review and (args.feedback == "off" or not args.review_url or args.review_when != "always"):
+        parser.error("--feedback-before-review needs --feedback, --review-url and --review-when always")
     if args.key_file:
         os.environ["CODING_EVAL_API_KEY"] = Path(args.key_file).read_text().strip()
     if args.review_key_file:
