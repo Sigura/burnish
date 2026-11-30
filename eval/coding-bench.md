@@ -20,6 +20,7 @@ models. Coordination with llm_coder runs through `eval/coord/burnish.md` (symlin
 | 4. final per-language comparison and OpenCode routing advice | done, section 4 |
 | 4a. DeepSeek V4.1 Flash and review setups (llm_coder, 29 tasks) | done: DeepSeek 3 seeds, Qwen3.8 alone 3 seeds, review setups seed 1 only |
 | 4b. review matrix, writer feedback, joined tasks (llm_coder, Nov 23-28) | done: matrix 3 seeds; feedback 3 seeds for Qwen3.8-27B, seed 1 for DeepSeek; joined tasks seed 1 |
+| 4c. feedback on the DeepSeek setups, joined seed 2 (llm_coder, Nov 29-30) | interim: compile gate, rules2, smoke-judged, more smoke seeds; final runs until ~Dec 2 |
 | model files for llm_coder | copied to `~/llm_coder/llm/models/burnish/` (sha256-verified) |
 | GPU 1 swap (2026-11-15) | done: new RTX 3090 Ti passes the load test, no HW throttling; power-limited speed, see "GPU health" |
 
@@ -245,6 +246,9 @@ Routing advice for OpenCode on this host (per-agent `model` setting):
 - **Coder-Next:** not recommended here. It needs two GPUs and scores below Qwen3.8-27B; its only advantage is ~3×
   faster runs, which Qwen3.6 MTP also offers on one GPU.
 - No per-language split is needed: no language has a different winner.
+- Superseded for the main coder (llm_coder, Nov 23-30): DeepSeek V4.1 Flash as the writer with a Qwen3.8-27B
+  reviewer (27.0 of 29 at pass@2 over 3 seeds, vs 15.7 for Qwen3.8 alone), plus the compile gate. The advice above
+  still holds when only Qwen-class models are available.
 
 Limits: single-turn tasks with one retry, 25 + 4 tasks, 3 seeds; no multi-turn agent tasks (llm_coder's OpenCode
 e2e covers that), thinking off throughout.
@@ -331,6 +335,32 @@ only, pass@2 out of 6 per set:
   there needs more seeds before it means anything.
 - Result files: `results/20261123-*` to `results/20261128-*`, plus the `*-rescored.json` copies of the Nov 15 runs.
 
+### Feedback on the DeepSeek setups and joined seed 2 (llm_coder runs, Nov 29-30, interim)
+
+Analysis: `~/llm_coder/docs/ff-study.md`. New flags: `--feedback smoke-judged` (on a smoke mismatch a separate call
+decides from the task text whether the code or the predicted output is wrong; only a code-wrong verdict becomes a fix
+turn) and `--feedback-before-review` (the checks also run on the draft before the review). DeepSeek + Qwen3.8 review,
+29 tasks, seed 1, against its 3-seed no-feedback mean 19.7 / 27.0 / 28.7:
+
+| setup | pass@1 | pass@2 | tests@2 | time per run |
+|---|---|---|---|---|
+| DeepSeek + Qwen3.8 review, compile | 18 | 28 | 28.7 | 24600 s |
+| DeepSeek + Qwen3.8 review, compile + rules2 | 20 | 23 | 27.6 | 17100 s |
+| DeepSeek + Qwen3.8 review only when a smoke check fails | 21 | 27 | 28.5 | 16740 s |
+
+- **The compile gate is a no-op on DeepSeek.** It fired on 0 of 40 attempts on the 29 tasks and on 2 of 30 on the
+  joined tasks; both fixed files still failed the tests on that attempt. DeepSeek's failures are logic errors.
+- **rules2 doesn't help DeepSeek** (0 of 38 attempts gated; pass@2 23, 3 under the lowest no-feedback seed): the
+  rules stay a Qwen-only prompt addition.
+- **Reviewing only when a check fails drops the review's value**: the checks rarely fail, so the reviewer barely runs.
+- **Judged smoke halves the checks that trigger a rewrite** (DeepSeek navigator + DeepSeek driver pair, seed 1: 10 vs
+  20 failed checks, pass@2 26 vs 26); the judge was right on 5 of 7 "expectation wrong" verdicts.
+- **Joined-task results are noise-bound.** With no feedback, DeepSeek + DeepSeek review solved 5 of 12 joined tasks in
+  seed 1 and 9 in seed 2; the smoke gains in the joined table above (5 and 6 of 6) mostly have no feedback change
+  behind them. Only feedback-changed attempts that then passed count as feedback's effect.
+- Pair smoke over 2 seeds: 20.5 / 27.0 / 28.5 vs no feedback 19.7 / 25.7 / 28.2; the extra solves had no smoke fix
+  behind them. Smoke seeds 2-3 on DeepSeek + Qwen3.8 review are still running.
+
 ## Reboot for the GPU 1 swap
 
 Before:
@@ -358,7 +388,8 @@ After:
 Qwen3.8-27B wins on coding quality in Python, bash and Kotlin: UD-Q6_K 15.0/25 at pass@2, GSQ-RCO IQ3_S 13.7/25 with
 ~40% less VRAM. The fast MoE models (Qwen3.6-35B-A3B with or without MTP, Coder-Next UD-IQ3_S or rco-37g-r2) solve
 8–10/25. Recommended routing: Qwen3.8-27B as the main OpenCode agent, Qwen3.6 MTP as `small_model`, Coder-Next
-dropped. Details and caveats in section 4.
+dropped. Details and caveats in section 4. Since Nov 23-30 llm_coder uses DeepSeek V4.1 Flash + Qwen3.8-27B review as
+the main coder (section 4, "Review matrix" and "Feedback on the DeepSeek setups").
 
 ## 5. Quantization review (Nov 14)
 
