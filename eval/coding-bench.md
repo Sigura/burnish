@@ -20,7 +20,7 @@ models. Coordination with llm_coder runs through `eval/coord/burnish.md` (symlin
 | 4. final per-language comparison and OpenCode routing advice | done, section 4 |
 | 4a. DeepSeek V4.1 Flash and review setups (llm_coder, 29 tasks) | done: DeepSeek 3 seeds, Qwen3.8 alone 3 seeds, review setups seed 1 only |
 | 4b. review matrix, writer feedback, joined tasks (llm_coder, Nov 23-28) | done: matrix 3 seeds; feedback 3 seeds for Qwen3.8-27B, seed 1 for DeepSeek; joined tasks seed 1 |
-| 4c. feedback on the DeepSeek setups, joined seed 2 (llm_coder, Nov 29-30) | interim: compile gate, rules2, smoke-judged, more smoke seeds; final runs until ~Dec 2 |
+| 4c. feedback on the DeepSeek setups, joined seed 2 (llm_coder, Nov 29 - Dec 1) | done: smoke 3 seeds, compile 2 seeds, smoke-judged, compile on the draft, rules2 and review-on-fail 1 seed; joined seed 2 |
 | model files for llm_coder | copied to `~/llm_coder/llm/models/burnish/` (sha256-verified) |
 | GPU 1 swap (2026-11-15) | done: new RTX 3090 Ti passes the load test, no HW throttling; power-limited speed, see "GPU health" |
 
@@ -335,31 +335,43 @@ only, pass@2 out of 6 per set:
   there needs more seeds before it means anything.
 - Result files: `results/20261123-*` to `results/20261128-*`, plus the `*-rescored.json` copies of the Nov 15 runs.
 
-### Feedback on the DeepSeek setups and joined seed 2 (llm_coder runs, Nov 29-30, interim)
+### Feedback on the DeepSeek setups and joined seed 2 (llm_coder runs, Nov 29 - Dec 1, final)
 
 Analysis: `~/llm_coder/docs/ff-study.md`. New flags: `--feedback smoke-judged` (on a smoke mismatch a separate call
 decides from the task text whether the code or the predicted output is wrong; only a code-wrong verdict becomes a fix
 turn) and `--feedback-before-review` (the checks also run on the draft before the review). DeepSeek + Qwen3.8 review,
-29 tasks, seed 1, against its 3-seed no-feedback mean 19.7 / 27.0 / 28.7:
+29 tasks, against its 3-seed no-feedback mean 19.7 / 27.0 / 28.7:
 
-| setup | pass@1 | pass@2 | tests@2 | time per run |
-|---|---|---|---|---|
-| DeepSeek + Qwen3.8 review, compile | 18 | 28 | 28.7 | 24600 s |
-| DeepSeek + Qwen3.8 review, compile + rules2 | 20 | 23 | 27.6 | 17100 s |
-| DeepSeek + Qwen3.8 review only when a smoke check fails | 21 | 27 | 28.5 | 16740 s |
+| setup | seeds | pass@1 | pass@2 | tests@2 | time per run |
+|---|---|---|---|---|---|
+| DeepSeek + Qwen3.8 review, compile | 2 | 18, 19 | 28, 26 | 28.7, 28.4 | 24587 s, 13968 s |
+| DeepSeek + Qwen3.8 review, smoke | 3 | 20, 20, 18 | 28, 27, 24 | 28.9, 28.1, 27.4 | 21434 s, 21340 s, 24253 s |
+| DeepSeek + Qwen3.8 review, smoke-judged | 1 | 22 | 26 | 28.5 | 17856 s |
+| DeepSeek + Qwen3.8 review, compile on the draft too | 1 | 17 | 23 | 27.5 | 10854 s |
+| DeepSeek + Qwen3.8 review, compile + rules2 | 1 | 20 | 23 | 27.6 | 17100 s |
+| DeepSeek + Qwen3.8 review only when a smoke check fails | 1 | 21 | 27 | 28.5 | 16740 s |
 
-- **The compile gate is a no-op on DeepSeek.** It fired on 0 of 40 attempts on the 29 tasks and on 2 of 30 on the
-  joined tasks; both fixed files still failed the tests on that attempt. DeepSeek's failures are logic errors.
+- **Smoke off confirmed.** Over 3 seeds smoke gives 19.3 / 26.3 / 28.1 vs no feedback 19.7 / 27.0 / 28.7 at 1.45x
+  the time; its rewrites lost py_shell_split and sh_rotate, which every no-feedback seed solves. On the DeepSeek
+  navigator + DeepSeek driver pair, 3 seeds give 20.3 / 27.0 / 28.5 vs 19.7 / 25.7 / 28.2 at 1.8x the time, and only
+  about 0.3 of a task comes from smoke fixes.
+- **The compile gate is a free no-op on DeepSeek.** After the review it fired on 0 of 79 attempts (2 seeds); on the
+  draft before the review on 1 of 41 (sh_e_replace, fixed, then passed). The compile-on-draft run's low pass@2 comes
+  from Python logic failures where no gate fired: seed noise. Keep the gate on after the revision; it is what helps
+  Qwen3.8 (+2.7 of 29).
+- **A judge does not make smoke safe.** Judged smoke cuts the checks that trigger a rewrite (14 vs 20-43 failed
+  checks here, 10 vs 20 on the pair) and the time (1.17x no feedback), but its "expectation wrong" verdicts were right
+  on 4 of 10 here and 5 of 7 on the pair; here it cleared failing attempts on sh_e_ext_count, sh_e_replace and
+  sh_env_export, which every no-feedback seed solves.
 - **rules2 doesn't help DeepSeek** (0 of 38 attempts gated; pass@2 23, 3 under the lowest no-feedback seed): the
   rules stay a Qwen-only prompt addition.
 - **Reviewing only when a check fails drops the review's value**: the checks rarely fail, so the reviewer barely runs.
-- **Judged smoke halves the checks that trigger a rewrite** (DeepSeek navigator + DeepSeek driver pair, seed 1: 10 vs
-  20 failed checks, pass@2 26 vs 26); the judge was right on 5 of 7 "expectation wrong" verdicts.
 - **Joined-task results are noise-bound.** With no feedback, DeepSeek + DeepSeek review solved 5 of 12 joined tasks in
-  seed 1 and 9 in seed 2; the smoke gains in the joined table above (5 and 6 of 6) mostly have no feedback change
-  behind them. Only feedback-changed attempts that then passed count as feedback's effect.
-- Pair smoke over 2 seeds: 20.5 / 27.0 / 28.5 vs no feedback 19.7 / 25.7 / 28.2; the extra solves had no smoke fix
-  behind them. Smoke seeds 2-3 on DeepSeek + Qwen3.8 review are still running.
+  seed 1 and 9 in seed 2. Over 2 seeds (pass@2 of 24): DeepSeek + Qwen3.8 review + compile 14, DeepSeek + DeepSeek
+  review 14, pair 13, DeepSeek + Qwen3.8 review 11, DeepSeek alone 8. Only feedback-changed attempts that then passed
+  count as feedback's effect.
+- Routing is unchanged: DeepSeek + Qwen3.8 review with the compile gate is llm_coder's main coder; no smoke, judged or
+  not.
 
 ## Reboot for the GPU 1 swap
 
