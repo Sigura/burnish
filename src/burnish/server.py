@@ -102,6 +102,12 @@ def create_app(cfg: Config, pipeline: Pipeline | None = None) -> FastAPI:
         )
         return SummarizeResponse(text=result.text, model=result.model, truncated=result.truncated)
 
+    @app.post("/unload")
+    def unload():
+        pipe.llm.unload()
+        logger.info("local model unloaded on request")
+        return {}
+
     @app.get("/health")
     def health():
         selection = pipe.selector.select()

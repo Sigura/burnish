@@ -28,6 +28,7 @@ class FakeEngine:
         self.truncated = False
         self.down = False
         self.requests = []
+        self.unloaded = False
 
     def chat(self, selection, system, user, max_tokens):
         if self.down:
@@ -40,6 +41,9 @@ class FakeEngine:
 
     def is_pulled(self, model):
         return True
+
+    def unload(self):
+        self.unloaded = True
 
 
 class Harness:

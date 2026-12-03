@@ -12,6 +12,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -82,14 +83,17 @@ def run_tests(task: dict, code: str) -> tuple[bool, str]:
         return proc.returncode == 0, output
 
 
-def chat(url: str, messages: list[dict], args) -> dict:
+def chat(url: str, messages: list[dict], args, think: bool = False) -> dict:
     body = {"messages": messages, "temperature": args.temperature, "seed": args.seed, "max_tokens": args.max_tokens}
     for key in SAMPLING:
         if getattr(args, key) is not None:
             body[key] = getattr(args, key)
     if args.model:
         body["model"] = args.model
-    if args.no_think:
+    if think:
+        # DeepSeek on KT reads `thinking`, Qwen on llama.cpp `enable_thinking`
+        body["chat_template_kwargs"] = {"enable_thinking": True, "thinking": True}
+    elif args.no_think:
         body["chat_template_kwargs"] = {"enable_thinking": False}
     headers = {"Content-Type": "application/json"}
     if os.environ.get("CODING_EVAL_API_KEY"):
@@ -111,8 +115,14 @@ REVIEW_SYSTEM = (
 )
 
 
+REPLAY: dict[str, dict] = {}  # --replay-first: task id -> stored result whose first attempt is reused
+PLACEBO_REVIEW = "A reviewer found problems. Re-check the file against the task and resubmit the complete file."
+
+
 def review(task_prompt: str, code: str, args) -> tuple[str, float]:
     """Independent review by another model: sees only the task and the code, answers OK or a few defect lines."""
+    if args.review_placebo:
+        return PLACEBO_REVIEW, 0.0
     numbered = "\n".join(f"{i:4} {line}" for i, line in enumerate(code.splitlines(), 1))
     body = {"messages": [{"role": "system", "content": REVIEW_SYSTEM},
                          {"role": "user", "content": f"Task: {task_prompt}\n\n{numbered}"}],
@@ -282,14 +292,46 @@ def check_and_fix(task: dict, code, reply: str, capped: bool, messages: list[dic
     return code, reply, capped, reviewed, checks
 
 
+@cache
+def context_pad(pad_dir: str, tokens: int) -> str:
+    """About `tokens` tokens (3.5 characters each) of text files from pad_dir, in sorted path order, so every task and
+    run gets the same filler; the real count is in each attempt's prompt_tokens."""
+    want, parts, size = int(tokens * 3.5), [], 0
+    for path in sorted(Path(pad_dir).rglob("*")):
+        if size >= want:
+            break
+        if not path.is_file() or path.suffix not in PAD_SUFFIXES:
+            continue
+        text = path.read_text(errors="replace")
+        chunk = f"--- {path.relative_to(pad_dir)}\n{text[:want - size]}\n"
+        parts.append(chunk)
+        size += len(chunk)
+    if size < want:
+        raise SystemExit(f"--pad-dir {pad_dir} holds only {size} characters of text, {want} needed")
+    return "".join(parts)
+
+
+PAD_SUFFIXES = {".py", ".sh", ".md", ".txt", ".toml", ".c", ".h", ".cpp", ".rs", ".go", ".js", ".ts", ".kt", ".java"}
+PAD_INTRO = "Other files of the repository, for context only (the task below does not concern them):\n```\n{pad}```\n\n"
+
+
 def solve(task: dict, args) -> dict:
     prompt = f"{task['prompt'].strip()}\n\nWrite the file `{task['file']}`."
+    if args.context_pad:
+        prompt = PAD_INTRO.format(pad=context_pad(args.pad_dir, args.context_pad)) + prompt
     system = SYSTEM + (f"\n\n{Path(args.system_extra).read_text().strip()}" if args.system_extra else "")
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     attempts = []
     for attempt in range(args.attempts):
         try:
-            data = chat(args.url, messages, args)
+            if attempt == 0 and REPLAY:
+                old = REPLAY[task["id"]]["attempts"][0]
+                data = {"choices": [{"message": {"content": old["reply"]},
+                                     "finish_reason": "length" if old.get("capped") else "stop"}],
+                        "usage": {"completion_tokens": old.get("completion_tokens"),
+                                  "prompt_tokens": old.get("prompt_tokens")}, "_seconds": old["seconds"]}
+            else:
+                data = chat(args.url, messages, args, think=args.think_retry and attempt > 0)
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")
             # a runaway earlier reply can push the retry prompt past the server context: a failed attempt, not a crash
@@ -307,7 +349,7 @@ def solve(task: dict, args) -> dict:
         if args.feedback_before_review and code is not None:
             code, reply, capped, reviewed, draft_checks = check_and_fix(task, code, reply, capped, messages, data,
                                                                         reviewed, args)
-        if code is not None and args.review_url and args.review_when == "always":
+        if code is not None and (args.review_url or args.review_placebo) and args.review_when == "always":
             verdict, review_seconds = review(task["prompt"].strip(), code, args)
             reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
             data["_seconds"] += review_seconds
@@ -333,13 +375,24 @@ def solve(task: dict, args) -> dict:
         usage = data.get("usage", {})
         attempts.append({"passed": passed, "capped": capped, "output": output[-FEEDBACK_CHARS:],
                          "seconds": round(data["_seconds"], 1),
-                         "completion_tokens": usage.get("completion_tokens"), "reply": reply,
+                         "completion_tokens": usage.get("completion_tokens"),
+                         "prompt_tokens": usage.get("prompt_tokens"), "reply": reply,
                          **({"review": reviewed} if reviewed else {}), **({"feedback": checks} if checks else {}),
                          **({"feedback_draft": draft_checks} if draft_checks else {})})
+        if attempt == 0 and REPLAY:
+            attempts[-1]["replayed"] = True
         if passed:
             break
+        note = ""
+        if args.review_when == "test-fail" and code is not None and attempt < args.attempts - 1:
+            verdict, review_seconds = review(f"{task['prompt'].strip()}\n\nThe tests failed on this file:\n"
+                                             f"{output[-FEEDBACK_CHARS:]}", code, args)
+            attempts[-1]["review_after_tests"] = {"verdict": verdict, "seconds": round(review_seconds, 1)}
+            attempts[-1]["seconds"] = round(attempts[-1]["seconds"] + review_seconds, 1)
+            if verdict.rstrip(".").upper() != "OK":
+                note = f"A reviewer who saw the failure reported:\n```\n{verdict}\n```\n"
         messages += [{"role": "assistant", "content": reply},
-                     {"role": "user", "content": f"The tests failed:\n```\n{output[-FEEDBACK_CHARS:]}\n```\n"
+                     {"role": "user", "content": f"The tests failed:\n```\n{output[-FEEDBACK_CHARS:]}\n```\n{note}"
                                                  f"Reply with the corrected complete `{task['file']}`."}]
     return {"id": task["id"], "lang": task["lang"], "attempts": attempts}
 
@@ -400,9 +453,24 @@ def main():
     parser.add_argument("--feedback-before-review", action="store_true",
                         help="also run the --feedback checks (and fix turns) on the draft before the review, so the "
                              "reviewer sees a file that passed them; recorded as feedback_draft")
-    parser.add_argument("--review-when", choices=("always", "ff-fail"), default="always",
-                        help="ff-fail: review only when a --feedback check fails; the reviewer also sees the failure")
+    parser.add_argument("--review-when", choices=("always", "ff-fail", "test-fail"), default="always",
+                        help="ff-fail: review only when a --feedback check fails; the reviewer also sees the failure. "
+                             "test-fail: no review before the tests; after a failed attempt the reviewer sees the code "
+                             "and the test output, and its verdict goes into the retry message")
+    parser.add_argument("--replay-first", metavar="RESULT_JSON",
+                        help="reuse attempt 1 of a stored solo run without review or feedback (its reply, re-tested "
+                             "with the current tests, and its time); only later attempts call the model")
     parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
+    parser.add_argument("--review-placebo", action="store_true",
+                        help="no reviewer call: every reviewed attempt gets the fixed PLACEBO_REVIEW text as the "
+                             "verdict, so the writer re-checks without any defect named (needs no --review-url)")
+    parser.add_argument("--context-pad", type=int, default=0, metavar="TOKENS",
+                        help="put about TOKENS tokens of unrelated text from --pad-dir in front of the task")
+    parser.add_argument("--pad-dir", help="directory whose text files fill --context-pad (sorted path order)")
+    parser.add_argument("--think-retry", action="store_true",
+                        help="thinking on for the first writer call of attempts 2+ (both template keys), off otherwise")
+    parser.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
+                        help="recorded in the result file's meta, e.g. engine=kt build=fp8 (repeatable)")
     parser.add_argument("--no-think", action="store_true", help="send chat_template_kwargs.enable_thinking=false")
     parser.add_argument("--key-file", help="file with the API key for --url (instead of env CODING_EVAL_API_KEY)")
     parser.add_argument("--review-key-file",
@@ -415,6 +483,20 @@ def main():
         parser.error("--review-when ff-fail needs --feedback and --review-url")
     if args.feedback_before_review and (args.feedback == "off" or not args.review_url or args.review_when != "always"):
         parser.error("--feedback-before-review needs --feedback, --review-url and --review-when always")
+    if args.review_placebo and (args.review_url or args.review_when == "ff-fail"):
+        parser.error("--review-placebo replaces the reviewer: drop --review-url; not with --review-when ff-fail")
+    if args.review_when == "test-fail" and not (args.review_url or args.review_placebo):
+        parser.error("--review-when test-fail needs --review-url or --review-placebo")
+    if bool(args.context_pad) != bool(args.pad_dir):
+        parser.error("--context-pad and --pad-dir go together")
+    if any("=" not in m for m in args.meta):
+        parser.error("--meta takes KEY=VALUE")
+    if args.replay_first:
+        stored = json.loads(Path(args.replay_first).read_text())
+        sa = stored["args"]
+        if sa.get("review_url") or sa.get("review_placebo") or (sa.get("feedback") or "off") != "off":
+            parser.error("--replay-first needs a solo run without review or --feedback")
+        REPLAY.update({r["id"]: r for r in stored["results"]})
     if args.key_file:
         os.environ["CODING_EVAL_API_KEY"] = Path(args.key_file).read_text().strip()
     if args.review_key_file:
@@ -430,6 +512,8 @@ def main():
         tasks = [t for t in tasks if not fnmatch.fnmatch(t["id"], args.exclude)]
     if not tasks:
         parser.error("no tasks matched")
+    if REPLAY and (missing := [t["id"] for t in tasks if t["id"] not in REPLAY]):
+        parser.error(f"--replay-first has no result for {', '.join(missing)}")
 
     if args.ref:
         bad = 0
@@ -462,17 +546,59 @@ def main():
 
     if not args.url:
         parser.error("--url is required unless --ref or --rescore")
-    results = []
+    (ROOT / "results").mkdir(exist_ok=True)
+    # written after each task, so a host hang loses one task; a rerun with the same label and args resumes from it
+    partial = ROOT / "results" / f"{args.label}.partial.json"
+    saved = json.loads(partial.read_text()) if partial.exists() else {"args": vars(args), "results": []}
+    if saved["args"] != vars(args):
+        changed = sorted(k for k in set(saved["args"]) | set(vars(args)) if saved["args"].get(k) != vars(args).get(k))
+        parser.error(f"{partial} was started with other args ({', '.join(changed)}); finish it with those or move it away")
+    results = saved["results"]
+    meta = saved.get("meta") or {"started": f"{datetime.now():%Y-%m-%d %H:%M:%S}", **dict(m.split("=", 1) for m in args.meta),
+                                 "server": server_info(args.url, os.environ.get("CODING_EVAL_API_KEY")),
+                                 **({"review_server": server_info(args.review_url, os.environ.get("CODING_EVAL_REVIEW_KEY"))}
+                                    if args.review_url else {})}
+    done = {r["id"] for r in results}
+    if done:
+        print(f"resuming {partial}: {len(done)} tasks done", flush=True)
+        meta.setdefault("resumed", []).append(f"{datetime.now():%Y-%m-%d %H:%M:%S} after {len(done)} tasks")
     for task in tasks:
+        if task["id"] in done:
+            continue
         r = solve(task, args)
         results.append(r)
+        tmp = partial.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"args": vars(args), "meta": meta, "results": results}, indent=1))
+        os.replace(tmp, partial)
         marks = "".join("+" if a["passed"] else "-" for a in r["attempts"])
         print(f"{task['id']:<28} {marks:<3} {sum(a['seconds'] for a in r['attempts']):7.1f} s", flush=True)
     summary = summarize(results, args.attempts)
     out = ROOT / "results" / f"{datetime.now():%Y%m%d-%H%M%S}-{args.label}.json"
-    out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps({"args": vars(args), "summary": summary, "results": results}, indent=1))
+    out.write_text(json.dumps({"args": vars(args), "meta": meta, "summary": summary, "results": results}, indent=1))
+    partial.unlink(missing_ok=True)
     print_summary(summary, out)
+
+
+def server_info(url: str, key: str | None) -> dict:
+    """What the server says it runs: llama.cpp /props (model path, build), SGLang /get_server_info (model path,
+    quantization, KV dtype), /v1/models. An endpoint the engine lacks is recorded with its error."""
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    keep = ("model_path", "build_info", "version", "quantization", "kv_cache_dtype", "context_length",
+            "chunked_prefill_size", "total_slots", "n_ctx")
+    out = {"url": url}
+    for path in ("/props", "/get_server_info", "/v1/models"):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url + path, headers=headers), timeout=30) as resp:
+                data = json.load(resp)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            out[path] = f"error: {e}"
+            continue
+        if path == "/v1/models":
+            out[path] = [m.get("id") for m in data.get("data", [])]
+        else:
+            flat = {**data, **(data.get("default_generation_settings") or {})}
+            out[path] = {k: flat[k] for k in keep if k in flat}
+    return out
 
 
 def print_summary(summary: dict, out: Path):
