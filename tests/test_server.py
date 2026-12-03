@@ -45,3 +45,8 @@ def test_health_reports_each_service(client, harness):
     assert body["model_downloaded"] is True
     assert body["gpus_busy"] is False
     assert "LanguageTool" in body["languagetool"]
+
+
+def test_unload_frees_the_local_model(client, harness):
+    assert client.post("/unload").status_code == 200
+    assert harness.engine.unloaded is True
