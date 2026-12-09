@@ -83,8 +83,10 @@ def run_tests(task: dict, code: str) -> tuple[bool, str]:
         return proc.returncode == 0, output
 
 
-def chat(url: str, messages: list[dict], args, think: bool = False) -> dict:
+def chat(url: str, messages: list[dict], args, think: bool = False, logprobs: bool = False) -> dict:
     body = {"messages": messages, "temperature": args.temperature, "seed": args.seed, "max_tokens": args.max_tokens}
+    if logprobs:
+        body["logprobs"] = True
     for key in SAMPLING:
         if getattr(args, key) is not None:
             body[key] = getattr(args, key)
@@ -115,7 +117,8 @@ REVIEW_SYSTEM = (
 )
 
 
-REPLAY: dict[str, dict] = {}  # --replay-first: task id -> stored result whose first attempt is reused
+REPLAY: dict[str, dict] = {}  # --replay-first: task id -> stored result whose first attempts are reused
+LOGPROBS: list[dict] = []  # --logprobs-from: one entry per writer call of the current task, for the side file
 PLACEBO_REVIEW = "A reviewer found problems. Re-check the file against the task and resubmit the complete file."
 
 
@@ -322,16 +325,21 @@ def solve(task: dict, args) -> dict:
     system = SYSTEM + (f"\n\n{Path(args.system_extra).read_text().strip()}" if args.system_extra else "")
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     attempts = []
+    stored = REPLAY[task["id"]]["attempts"] if REPLAY else []
+    n_replay = min(args.replay_attempts, len(stored)) if REPLAY else 0
+    snapshots, best = [], None  # --keep-best: messages after each failed attempt; index of the best attempt so far
     for attempt in range(args.attempts):
+        replayed = attempt < n_replay
+        want_lp = bool(args.logprobs_from) and not replayed and attempt + 1 >= args.logprobs_from
         try:
-            if attempt == 0 and REPLAY:
-                old = REPLAY[task["id"]]["attempts"][0]
+            if replayed:
+                old = stored[attempt]
                 data = {"choices": [{"message": {"content": old["reply"]},
                                      "finish_reason": "length" if old.get("capped") else "stop"}],
                         "usage": {"completion_tokens": old.get("completion_tokens"),
                                   "prompt_tokens": old.get("prompt_tokens")}, "_seconds": old["seconds"]}
             else:
-                data = chat(args.url, messages, args, think=args.think_retry and attempt > 0)
+                data = chat(args.url, messages, args, think=args.think_retry and attempt > 0, logprobs=want_lp)
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")
             # a runaway earlier reply can push the retry prompt past the server context: a failed attempt, not a crash
@@ -341,15 +349,17 @@ def solve(task: dict, args) -> dict:
                              "seconds": 0.0, "completion_tokens": 0, "reply": ""})
             break
         choice = data["choices"][0]
+        if want_lp:
+            keep_logprobs(task["id"], attempt, "write", choice)
         reply = choice["message"].get("content") or ""
         capped = choice.get("finish_reason") == "length"
         code = extract_code(reply)
-        reviewed = None
+        reviewed = stored[attempt].get("review") if replayed else None
         draft_checks = []
-        if args.feedback_before_review and code is not None:
+        if args.feedback_before_review and code is not None and not replayed:
             code, reply, capped, reviewed, draft_checks = check_and_fix(task, code, reply, capped, messages, data,
                                                                         reviewed, args)
-        if code is not None and (args.review_url or args.review_placebo) and args.review_when == "always":
+        if code is not None and (args.review_url or args.review_placebo) and args.review_when == "always" and not replayed:
             verdict, review_seconds = review(task["prompt"].strip(), code, args)
             reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
             data["_seconds"] += review_seconds
@@ -358,13 +368,15 @@ def solve(task: dict, args) -> dict:
                              {"role": "user", "content": f"A reviewer reported:\n```\n{verdict}\n```\nFix the real defects "
                                                          f"(ignore findings that are wrong) and reply with the corrected "
                                                          f"complete `{task['file']}`."}]
-                revised = chat(args.url, messages, args)
+                revised = chat(args.url, messages, args, logprobs=want_lp)
                 data["_seconds"] += revised["_seconds"]
+                if want_lp:
+                    keep_logprobs(task["id"], attempt, "revise", revised["choices"][0])
                 reply = revised["choices"][0]["message"].get("content") or ""
                 capped = revised["choices"][0].get("finish_reason") == "length"
                 code = extract_code(reply)
         checks = []
-        if args.feedback != "off":
+        if args.feedback != "off" and not replayed:
             code, reply, capped, reviewed, checks = check_and_fix(task, code, reply, capped, messages, data, reviewed,
                                                                   args)
         if code is None:
@@ -379,12 +391,13 @@ def solve(task: dict, args) -> dict:
                          "prompt_tokens": usage.get("prompt_tokens"), "reply": reply,
                          **({"review": reviewed} if reviewed else {}), **({"feedback": checks} if checks else {}),
                          **({"feedback_draft": draft_checks} if draft_checks else {})})
-        if attempt == 0 and REPLAY:
+        if replayed:
             attempts[-1]["replayed"] = True
         if passed:
             break
         note = ""
-        if args.review_when == "test-fail" and code is not None and attempt < args.attempts - 1:
+        if (args.review_when == "test-fail" and code is not None and attempt < args.attempts - 1
+                and attempt + 1 >= n_replay):
             verdict, review_seconds = review(f"{task['prompt'].strip()}\n\nThe tests failed on this file:\n"
                                              f"{output[-FEEDBACK_CHARS:]}", code, args)
             attempts[-1]["review_after_tests"] = {"verdict": verdict, "seconds": round(review_seconds, 1)}
@@ -394,7 +407,20 @@ def solve(task: dict, args) -> dict:
         messages += [{"role": "assistant", "content": reply},
                      {"role": "user", "content": f"The tests failed:\n```\n{output[-FEEDBACK_CHARS:]}\n```\n{note}"
                                                  f"Reply with the corrected complete `{task['file']}`."}]
+        snapshots.append(list(messages))
+        if best is None or test_fraction(attempts[-1]) >= test_fraction(attempts[best]):
+            best = attempt
+        elif args.keep_best and n_replay <= attempt + 1 < args.attempts:
+            # the next round starts from the best version so far and its failing output, not from this rewrite
+            messages = list(snapshots[best])
+            attempts[-1]["keep_best"] = {"back_to_attempt": best + 1}
     return {"id": task["id"], "lang": task["lang"], "attempts": attempts}
+
+
+def keep_logprobs(task_id: str, attempt: int, call: str, choice: dict):
+    content = (choice.get("logprobs") or {}).get("content")
+    LOGPROBS.append({"task": task_id, "attempt": attempt + 1, "call": call,
+                     "logprobs": [[t.get("token"), t.get("logprob")] for t in content] if content else None})
 
 
 def test_fraction(attempt: dict) -> float:
@@ -460,6 +486,17 @@ def main():
     parser.add_argument("--replay-first", metavar="RESULT_JSON",
                         help="reuse attempt 1 of a stored solo run without review or feedback (its reply, re-tested "
                              "with the current tests, and its time); only later attempts call the model")
+    parser.add_argument("--replay-attempts", type=int, default=1, metavar="K",
+                        help="with --replay-first: reuse the first K attempts (their replies, review verdicts and "
+                             "times; replies re-tested). K >= 2 needs a stored run with the same review and feedback "
+                             "settings; the writer's history holds each replayed attempt's final reply and test output")
+    parser.add_argument("--keep-best", action="store_true",
+                        help="when an attempt passes fewer hidden tests than the best so far, the next attempt starts "
+                             "from the best attempt's reply and test output (recorded as keep_best)")
+    parser.add_argument("--logprobs-from", type=int, default=0, metavar="N",
+                        help="request token logprobs for the writer calls of attempts N and later; stored in "
+                             "<result>-logprobs.jsonl next to the result")
+    parser.add_argument("--out-dir", default=str(ROOT / "results"), help="where result files go")
     parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
     parser.add_argument("--review-placebo", action="store_true",
                         help="no reviewer call: every reviewed attempt gets the fixed PLACEBO_REVIEW text as the "
@@ -494,9 +531,16 @@ def main():
     if args.replay_first:
         stored = json.loads(Path(args.replay_first).read_text())
         sa = stored["args"]
-        if sa.get("review_url") or sa.get("review_placebo") or (sa.get("feedback") or "off") != "off":
-            parser.error("--replay-first needs a solo run without review or --feedback")
+        if args.replay_attempts == 1:
+            if sa.get("review_url") or sa.get("review_placebo") or (sa.get("feedback") or "off") != "off":
+                parser.error("--replay-first needs a solo run without review or --feedback")
+        elif ((sa.get("review_model") if sa.get("review_url") else None) != (args.review_model if args.review_url else None)
+              or bool(sa.get("review_placebo")) != args.review_placebo
+              or (sa.get("feedback") or "off") != args.feedback or (sa.get("review_when") or "always") != args.review_when):
+            parser.error("--replay-attempts 2+ needs a stored run with the same review and --feedback settings")
         REPLAY.update({r["id"]: r for r in stored["results"]})
+    if args.replay_attempts > 1 and not args.replay_first:
+        parser.error("--replay-attempts needs --replay-first")
     if args.key_file:
         os.environ["CODING_EVAL_API_KEY"] = Path(args.key_file).read_text().strip()
     if args.review_key_file:
@@ -538,7 +582,8 @@ def main():
                     a["output"] = output[-FEEDBACK_CHARS:]
             print(f"{r['id']:<28} {''.join('+' if a['passed'] else '-' for a in r['attempts'])}", flush=True)
         attempts = data["args"]["attempts"]
-        data.update(summary=summarize(results, attempts), results=results, rescored_from=src.name)
+        data.update(summary=summarize(results, attempts), results=results, rescored_from=src.name,
+                    rescore_tools=tool_versions())
         out = src.with_name(f"{src.stem}-rescored.json")
         out.write_text(json.dumps(data, indent=1))
         print_summary(data["summary"], out)
@@ -546,9 +591,11 @@ def main():
 
     if not args.url:
         parser.error("--url is required unless --ref or --rescore")
-    (ROOT / "results").mkdir(exist_ok=True)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     # written after each task, so a host hang loses one task; a rerun with the same label and args resumes from it
-    partial = ROOT / "results" / f"{args.label}.partial.json"
+    partial = out_dir / f"{args.label}.partial.json"
+    logprobs_partial = partial.with_suffix(".logprobs.jsonl")
     saved = json.loads(partial.read_text()) if partial.exists() else {"args": vars(args), "results": []}
     if saved["args"] != vars(args):
         changed = sorted(k for k in set(saved["args"]) | set(vars(args)) if saved["args"].get(k) != vars(args).get(k))
@@ -557,7 +604,8 @@ def main():
     meta = saved.get("meta") or {"started": f"{datetime.now():%Y-%m-%d %H:%M:%S}", **dict(m.split("=", 1) for m in args.meta),
                                  "server": server_info(args.url, os.environ.get("CODING_EVAL_API_KEY")),
                                  **({"review_server": server_info(args.review_url, os.environ.get("CODING_EVAL_REVIEW_KEY"))}
-                                    if args.review_url else {})}
+                                    if args.review_url else {}),
+                                 "tools": tool_versions()}
     done = {r["id"] for r in results}
     if done:
         print(f"resuming {partial}: {len(done)} tasks done", flush=True)
@@ -565,18 +613,42 @@ def main():
     for task in tasks:
         if task["id"] in done:
             continue
+        LOGPROBS.clear()
         r = solve(task, args)
         results.append(r)
+        if args.logprobs_from:
+            with logprobs_partial.open("a") as f:
+                f.writelines(json.dumps(e) + "\n" for e in LOGPROBS)
         tmp = partial.with_suffix(".tmp")
         tmp.write_text(json.dumps({"args": vars(args), "meta": meta, "results": results}, indent=1))
         os.replace(tmp, partial)
         marks = "".join("+" if a["passed"] else "-" for a in r["attempts"])
         print(f"{task['id']:<28} {marks:<3} {sum(a['seconds'] for a in r['attempts']):7.1f} s", flush=True)
     summary = summarize(results, args.attempts)
-    out = ROOT / "results" / f"{datetime.now():%Y%m%d-%H%M%S}-{args.label}.json"
+    out = out_dir / f"{datetime.now():%Y%m%d-%H%M%S}-{args.label}.json"
     out.write_text(json.dumps({"args": vars(args), "meta": meta, "summary": summary, "results": results}, indent=1))
+    if logprobs_partial.exists():
+        os.replace(logprobs_partial, out.with_name(f"{out.stem}-logprobs.jsonl"))
     partial.unlink(missing_ok=True)
     print_summary(summary, out)
+
+
+TOOL_COMMANDS = {"python3": ["python3", "--version"], "bash": ["bash", "--version"], "awk": ["awk", "-W", "version"],
+                 "kotlinc": ["kotlinc", "-version"], "java": ["java", "-version"]}
+
+
+def tool_versions() -> dict[str, str | None]:
+    """First line of each test tool's version output (kotlinc: last) with its path; None when it is not on PATH."""
+    out = {}
+    for name, cmd in TOOL_COMMANDS.items():
+        path = shutil.which(cmd[0])
+        if path is None:
+            out[name] = None
+            continue
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        lines = [l for l in (proc.stdout + proc.stderr).splitlines() if l.strip() and not l.startswith("warning:")]
+        out[name] = f"{lines[-1 if name == 'kotlinc' else 0].strip()} ({path})"
+    return out
 
 
 def server_info(url: str, key: str | None) -> dict:
