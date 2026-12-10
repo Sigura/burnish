@@ -399,11 +399,11 @@ def solve(task: dict, args) -> dict:
         if args.feedback != "off" and not replayed:
             code, reply, capped, reviewed, checks = check_and_fix(task, code, reply, capped, messages, data, reviewed,
                                                                   args)
+        per_test = [] if task["id"] in VISIBLE or args.test_report else None
         if code is None:
             passed = False
             output = f"reply cut off at --max-tokens {args.max_tokens}" if capped else "no fenced code block in the reply"
         else:
-            per_test = [] if task["id"] in VISIBLE else None
             passed, output = run_tests(task, code, report=per_test)
         usage = data.get("usage", {})
         attempts.append({"passed": passed, "capped": capped, "output": output[-FEEDBACK_CHARS:],
@@ -414,7 +414,7 @@ def solve(task: dict, args) -> dict:
                          **({"feedback_draft": draft_checks} if draft_checks else {})})
         if replayed:
             attempts[-1]["replayed"] = True
-        if task["id"] in VISIBLE and code is not None:
+        if per_test is not None:
             attempts[-1]["tests"] = {name: ok for name, ok, _ in per_test}
         if passed:
             break
@@ -536,6 +536,8 @@ def main():
                         help="{task id: {\"visible\": [test names]}}: after the replayed attempts the writer sees only "
                              "the output of these tests (a run stops when they all pass); scoring uses all tests, and "
                              "each attempt records per-test results")
+    parser.add_argument("--test-report", action="store_true",
+                        help="record each attempt's per-test results (the helpers' CE_TEST_REPORT) as `tests`")
     parser.add_argument("--feedback-extra", metavar="JSON",
                         help="{task id: text}: added to the test feedback that leads into the first live attempt")
     parser.add_argument("--out-dir", default=str(ROOT / "results"), help="where result files go")
