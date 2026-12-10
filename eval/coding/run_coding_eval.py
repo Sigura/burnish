@@ -24,6 +24,10 @@ RUNNERS = {
     "python": (["python3", "-s", "-E", "test.py"], "_runner.py", "python3"),
     "bash": (["bash", "test.sh"], "assert.sh", "bash"),
     "kotlin": (["bash", "test.sh"], "TestKit.kt", "kotlinc"),
+    "javascript": (["node", "test.js"], "testkit.js", "node"),
+    "c": (["bash", "test.sh"], "testkit.h", "gcc"),
+    "cpp": (["bash", "test.sh"], "testkit.h", "g++"),
+    "glsl": (["python3", "-s", "-E", "test.py"], "glslkit.py", "python3"),
 }
 SAMPLING = ("top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
 TEST_TIMEOUT = 60
@@ -678,7 +682,9 @@ def main():
 
 
 TOOL_COMMANDS = {"python3": ["python3", "--version"], "bash": ["bash", "--version"], "awk": ["awk", "-W", "version"],
-                 "kotlinc": ["kotlinc", "-version"], "java": ["java", "-version"]}
+                 "kotlinc": ["kotlinc", "-version"], "java": ["java", "-version"], "node": ["node", "--version"],
+                 "gcc": ["gcc", "--version"], "g++": ["g++", "--version"],
+                 "glslangValidator": ["glslangValidator", "--version"]}
 
 
 def tool_versions() -> dict[str, str | None]:
