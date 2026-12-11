@@ -138,17 +138,18 @@ REVIEW_SYSTEM = (
 REPLAY: dict[str, dict] = {}  # --replay-first: task id -> stored result whose first attempts are reused
 VISIBLE: dict[str, list[str]] = {}  # --visible-tests: task id -> test names whose output the writer sees in live rounds
 FEEDBACK_EXTRA: dict[str, str] = {}  # --feedback-extra: task id -> text added to the feedback before the first live round
+REVIEW_EXTRA: dict[str, str] = {}  # --review-extra: task id -> text added to the reviewer's input on the replayed draft
 LOGPROBS: list[dict] = []  # --logprobs-from: one entry per writer call of the current task, for the side file
 PLACEBO_REVIEW = "A reviewer found problems. Re-check the file against the task and resubmit the complete file."
 
 
-def review(task_prompt: str, code: str, args) -> tuple[str, float]:
+def review(task_prompt: str, code: str, args, extra: str = "") -> tuple[str, float]:
     """Independent review by another model: sees only the task and the code, answers OK or a few defect lines."""
     if args.review_placebo:
         return PLACEBO_REVIEW, 0.0
     numbered = "\n".join(f"{i:4} {line}" for i, line in enumerate(code.splitlines(), 1))
     body = {"messages": [{"role": "system", "content": REVIEW_SYSTEM},
-                         {"role": "user", "content": f"Task: {task_prompt}\n\n{numbered}"}],
+                         {"role": "user", "content": f"Task: {task_prompt}\n\n{numbered}" + (f"\n\n{extra}" if extra else "")}],
             "max_tokens": args.review_max_tokens, "temperature": args.review_temperature, "seed": args.seed,
             "chat_template_kwargs": {"enable_thinking": args.review_think, "thinking": args.review_think}}
     if args.review_model:
@@ -350,14 +351,16 @@ def solve(task: dict, args) -> dict:
     snapshots, best = [], None  # --keep-best: messages after each failed attempt; index of the best attempt so far
     for attempt in range(args.attempts):
         replayed = attempt < n_replay
+        draft = args.replay_draft and attempt == n_replay and attempt < len(stored)
         want_lp = bool(args.logprobs_from) and not replayed and attempt + 1 >= args.logprobs_from
         try:
-            if replayed:
+            if replayed or draft:
                 old = stored[attempt]
                 data = {"choices": [{"message": {"content": old["reply"]},
                                      "finish_reason": "length" if old.get("capped") else "stop"}],
                         "usage": {"completion_tokens": old.get("completion_tokens"),
-                                  "prompt_tokens": old.get("prompt_tokens")}, "_seconds": old["seconds"]}
+                                  "prompt_tokens": old.get("prompt_tokens")},
+                        "_seconds": 0.0 if draft else old["seconds"]}
             else:
                 data = chat(args.url, messages, args, think=args.think_retry and attempt > 0, logprobs=want_lp)
         except urllib.error.HTTPError as e:
@@ -380,8 +383,9 @@ def solve(task: dict, args) -> dict:
             code, reply, capped, reviewed, draft_checks = check_and_fix(task, code, reply, capped, messages, data,
                                                                         reviewed, args)
         if code is not None and (args.review_url or args.review_placebo) and args.review_when == "always" and not replayed:
-            verdict, review_seconds = review(task["prompt"].strip(), code, args)
-            reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
+            extra = REVIEW_EXTRA.get(task["id"], "") if draft else ""
+            verdict, review_seconds = review(task["prompt"].strip(), code, args, extra)
+            reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1), **({"extra": extra} if extra else {})}
             data["_seconds"] += review_seconds
             if verdict.rstrip(".").upper() != "OK":
                 messages += [{"role": "assistant", "content": reply},
@@ -414,6 +418,8 @@ def solve(task: dict, args) -> dict:
                          **({"feedback_draft": draft_checks} if draft_checks else {})})
         if replayed:
             attempts[-1]["replayed"] = True
+        if draft:
+            attempts[-1]["draft_replayed"] = {"reply": stored[attempt]["reply"], "seconds": stored[attempt]["seconds"]}
         if per_test is not None:
             attempts[-1]["tests"] = {name: ok for name, ok, _ in per_test}
         if passed:
@@ -540,6 +546,12 @@ def main():
                         help="record each attempt's per-test results (the helpers' CE_TEST_REPORT) as `tests`")
     parser.add_argument("--feedback-extra", metavar="JSON",
                         help="{task id: text}: added to the test feedback that leads into the first live attempt")
+    parser.add_argument("--replay-draft", action="store_true",
+                        help="with --replay-first: the stored reply of the first attempt after the replayed ones is "
+                             "the draft of a live attempt (no writer call; review and revision run live on it, its own "
+                             "time is not counted); recorded as draft_replayed")
+    parser.add_argument("--review-extra", metavar="JSON",
+                        help="with --replay-draft: {task id: text} added at the end of the reviewer's input on the draft")
     parser.add_argument("--out-dir", default=str(ROOT / "results"), help="where result files go")
     parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
     parser.add_argument("--review-placebo", action="store_true",
@@ -575,9 +587,14 @@ def main():
     if args.replay_first:
         stored = json.loads(Path(args.replay_first).read_text())
         sa = stored["args"]
-        if args.replay_attempts == 1:
+        if args.replay_attempts <= 1:
             if sa.get("review_url") or sa.get("review_placebo") or (sa.get("feedback") or "off") != "off":
                 parser.error("--replay-first needs a solo run without review or --feedback")
+        elif args.review_when == "test-fail":
+            # this review only runs before live attempts, so the replayed ones come from a run without any review
+            if sa.get("review_url") or sa.get("review_placebo") or (sa.get("feedback") or "off") != args.feedback:
+                parser.error("--review-when test-fail with --replay-attempts 2+ needs a stored run without review and "
+                             "with the same --feedback")
         elif ((sa.get("review_model") if sa.get("review_url") else None) != (args.review_model if args.review_url else None)
               or bool(sa.get("review_placebo")) != args.review_placebo
               or (sa.get("feedback") or "off") != args.feedback or (sa.get("review_when") or "always") != args.review_when):
@@ -589,6 +606,13 @@ def main():
         if not args.replay_first:
             parser.error("--feedback-extra needs --replay-first")
         FEEDBACK_EXTRA.update(json.loads(Path(args.feedback_extra).read_text()))
+    if args.replay_draft and not (args.replay_first and (args.review_url or args.review_placebo)
+                                  and args.review_when == "always"):
+        parser.error("--replay-draft needs --replay-first, a reviewer and --review-when always")
+    if args.review_extra:
+        if not args.replay_draft:
+            parser.error("--review-extra needs --replay-draft")
+        REVIEW_EXTRA.update(json.loads(Path(args.review_extra).read_text()))
     if args.replay_attempts > 1 and not args.replay_first:
         parser.error("--replay-attempts needs --replay-first")
     if args.key_file:
