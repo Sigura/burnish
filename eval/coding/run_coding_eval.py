@@ -398,6 +398,8 @@ def solve(task: dict, args) -> dict:
                         **marks}
             data["_seconds"] += review_seconds
             if verdict.rstrip(".").upper() != "OK":
+                if args.test_draft:
+                    reviewed.update(draft_passed=run_tests(task, code)[0], draft_reply=reply)
                 messages += [{"role": "assistant", "content": reply},
                              {"role": "user", "content": f"A reviewer reported:\n```\n{verdict}\n```\nFix the real defects "
                                                          f"(ignore findings that are wrong) and reply with the corrected "
@@ -616,6 +618,9 @@ def main():
                              "logprob of the draft call; blank and comment-only lines left out) at the end of the "
                              "reviewer's input; needs --logprobs-from 1 and --review-when always; recorded as marks, "
                              "or marks_missing with the reason")
+    parser.add_argument("--test-draft", action="store_true",
+                        help="when a review leads to a revision, run the hidden tests on the draft first (not shown to "
+                             "anyone, not timed); recorded in the review as draft_passed and draft_reply")
     parser.add_argument("--out-dir", default=str(ROOT / "results"), help="where result files go")
     parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
     parser.add_argument("--review-placebo", action="store_true",
