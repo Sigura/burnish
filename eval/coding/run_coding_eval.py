@@ -140,6 +140,7 @@ VISIBLE: dict[str, list[str]] = {}  # --visible-tests: task id -> test names who
 FEEDBACK_EXTRA: dict[str, str] = {}  # --feedback-extra: task id -> text added to the feedback before the first live round
 REVIEW_EXTRA: dict[str, str] = {}  # --review-extra: task id -> text added to the reviewer's input on the replayed draft
 LOGPROBS: list[dict] = []  # --logprobs-from: one entry per writer call of the current task, for the side file
+COMMENT_STARTS = ("#", "//", "/*", "* ", "*/")
 PLACEBO_REVIEW = "A reviewer found problems. Re-check the file against the task and resubmit the complete file."
 
 
@@ -384,8 +385,17 @@ def solve(task: dict, args) -> dict:
                                                                         reviewed, args)
         if code is not None and (args.review_url or args.review_placebo) and args.review_when == "always" and not replayed:
             extra = REVIEW_EXTRA.get(task["id"], "") if draft else ""
+            marks = {}
+            if args.review_marks:
+                found = least_sure_lines(reply, (choice.get("logprobs") or {}).get("content"), args.review_marks)
+                if isinstance(found, str):
+                    marks = {"marks_missing": found}
+                else:
+                    marks = {"marks": found[0]}
+                    extra = found[1]
             verdict, review_seconds = review(task["prompt"].strip(), code, args, extra)
-            reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1), **({"extra": extra} if extra else {})}
+            reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1), **({"extra": extra} if extra else {}),
+                        **marks}
             data["_seconds"] += review_seconds
             if verdict.rstrip(".").upper() != "OK":
                 messages += [{"role": "assistant", "content": reply},
@@ -457,6 +467,55 @@ def solve(task: dict, args) -> dict:
             messages = list(snapshots[best])
             attempts[-1]["keep_best"] = {"back_to_attempt": best + 1}
     return {"id": task["id"], "lang": task["lang"], "attempts": attempts}
+
+
+def least_sure_lines(reply: str, content: list[dict] | None, n: int) -> tuple[list[int], str] | str:
+    """The n lines of the reply's last code block (as the reviewer numbers them) with the lowest mean token logprob,
+    blank and comment-only lines left out, and the sentence naming them for the reviewer; or why there are none."""
+    if not content:
+        return "no logprobs in the reply"
+    # the reply has the think tags removed (the model can still think under --no-think); the tokens keep them
+    tokens = [(t["token"].replace("<think>", "").replace("</think>", ""), t["logprob"]) for t in content]
+    starts, pos, i = [], 0, 0
+    while i < len(tokens) and pos < len(reply):
+        tok = tokens[i][0]
+        if "\ufffd" not in tok:
+            if not reply.startswith(tok, pos):
+                return "token text does not match the reply"
+            starts.append(pos)
+            pos += len(tok)
+            i += 1
+            continue
+        # byte tokens of a split multi-byte character decode to U+FFFD each: the run covers the reply characters up
+        # to where the next whole token matches
+        j = i
+        while j < len(tokens) and "\ufffd" in tokens[j][0]:
+            j += 1
+        nxt = tokens[j][0] if j < len(tokens) else ""
+        end = reply.find(nxt, pos + 1) if nxt else len(reply)
+        if end < 0 or end - pos > 4 * (j - i):
+            return "token text does not match the reply"
+        starts.extend([pos] * (j - i))
+        pos, i = end, j
+    if pos < len(reply):
+        return "token text does not match the reply"
+    clean = re.sub(r"<think>.*?</think>", lambda m: " " * len(m[0]), reply, flags=re.S)
+    blocks = list(re.finditer(r"```[^\n]*\n(.*?)```", clean, flags=re.S))
+    if not blocks:
+        return "no fenced code block"
+    start, end = blocks[-1].span(1)
+    src = reply[start:end].split("\n")
+    lines: dict[int, list[float]] = {}
+    for p, (_, lp) in zip(starts, tokens):
+        if start <= p < end:
+            lines.setdefault(reply.count("\n", start, p), []).append(lp)
+    lines = {k: v for k, v in lines.items() if src[k].strip() and not src[k].strip().startswith(COMMENT_STARTS)}
+    if not lines:
+        return "no scored code lines"
+    worst = sorted(sorted(lines, key=lambda k: sum(lines[k]) / len(lines[k]))[:n])
+    shown = "; ".join(f"line {k + 1}: `{src[k].strip()}`" for k in worst)
+    return ([k + 1 for k in worst], f"The writer was least sure about these {len(worst)} lines when writing the file. "
+                                    f"Check them first, then the rest: {shown}.")
 
 
 def keep_logprobs(task_id: str, attempt: int, call: str, choice: dict):
@@ -552,6 +611,11 @@ def main():
                              "time is not counted); recorded as draft_replayed")
     parser.add_argument("--review-extra", metavar="JSON",
                         help="with --replay-draft: {task id: text} added at the end of the reviewer's input on the draft")
+    parser.add_argument("--review-marks", type=int, default=0, metavar="N",
+                        help="name the N lines of each live draft the writer was least sure about (lowest mean token "
+                             "logprob of the draft call; blank and comment-only lines left out) at the end of the "
+                             "reviewer's input; needs --logprobs-from 1 and --review-when always; recorded as marks, "
+                             "or marks_missing with the reason")
     parser.add_argument("--out-dir", default=str(ROOT / "results"), help="where result files go")
     parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
     parser.add_argument("--review-placebo", action="store_true",
@@ -613,6 +677,9 @@ def main():
         if not args.replay_draft:
             parser.error("--review-extra needs --replay-draft")
         REVIEW_EXTRA.update(json.loads(Path(args.review_extra).read_text()))
+    if args.review_marks and not (args.logprobs_from == 1 and (args.review_url or args.review_placebo)
+                                  and args.review_when == "always" and not args.replay_draft):
+        parser.error("--review-marks needs --logprobs-from 1, a reviewer, --review-when always and no --replay-draft")
     if args.replay_attempts > 1 and not args.replay_first:
         parser.error("--replay-attempts needs --replay-first")
     if args.key_file:
