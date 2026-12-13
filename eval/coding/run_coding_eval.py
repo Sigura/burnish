@@ -102,6 +102,11 @@ def run_tests(task: dict, code: str, only: list[str] | None = None, report: list
 
 
 def chat(url: str, messages: list[dict], args, think: bool = False, logprobs: bool = False) -> dict:
+    if args.repeat_prompt in ("first", "all"):
+        users = [i for i, m in enumerate(messages) if m["role"] == "user"]
+        twice = users[:1] if args.repeat_prompt == "first" else users
+        messages = [{**m, "content": f"{m['content']}\n\n{m['content']}"} if i in twice else m
+                    for i, m in enumerate(messages)]
     body = {"messages": messages, "temperature": args.temperature, "seed": args.seed, "max_tokens": args.max_tokens}
     if logprobs:
         body["logprobs"] = True
@@ -149,8 +154,10 @@ def review(task_prompt: str, code: str, args, extra: str = "") -> tuple[str, flo
     if args.review_placebo:
         return PLACEBO_REVIEW, 0.0
     numbered = "\n".join(f"{i:4} {line}" for i, line in enumerate(code.splitlines(), 1))
-    body = {"messages": [{"role": "system", "content": REVIEW_SYSTEM},
-                         {"role": "user", "content": f"Task: {task_prompt}\n\n{numbered}" + (f"\n\n{extra}" if extra else "")}],
+    ask = f"Task: {task_prompt}\n\n{numbered}" + (f"\n\n{extra}" if extra else "")
+    if args.repeat_prompt == "review":
+        ask = f"{ask}\n\n{ask}"
+    body = {"messages": [{"role": "system", "content": REVIEW_SYSTEM}, {"role": "user", "content": ask}],
             "max_tokens": args.review_max_tokens, "temperature": args.review_temperature, "seed": args.seed,
             "chat_template_kwargs": {"enable_thinking": args.review_think, "thinking": args.review_think}}
     if args.review_model:
@@ -337,6 +344,7 @@ def context_pad(pad_dir: str, tokens: int) -> str:
 
 
 PAD_SUFFIXES = {".py", ".sh", ".md", ".txt", ".toml", ".c", ".h", ".cpp", ".rs", ".go", ".js", ".ts", ".kt", ".java"}
+PROMPT_PAD_NOTE = "\n\nThe text below is unrelated filler. Ignore it and do the task above.\n"
 PAD_INTRO = "Other files of the repository, for context only (the task below does not concern them):\n```\n{pad}```\n\n"
 
 
@@ -344,6 +352,12 @@ def solve(task: dict, args) -> dict:
     prompt = f"{task['prompt'].strip()}\n\nWrite the file `{task['file']}`."
     if args.context_pad:
         prompt = PAD_INTRO.format(pad=context_pad(args.pad_dir, args.context_pad)) + prompt
+    if args.pad_prompt:
+        # as many characters as --repeat-prompt adds (a blank line and the prompt again)
+        filler = Path(args.pad_prompt).read_text()[:len(prompt) + 2 - len(PROMPT_PAD_NOTE)]
+        if len(filler) < len(prompt) + 2 - len(PROMPT_PAD_NOTE):
+            raise SystemExit(f"--pad-prompt {args.pad_prompt} is shorter than the prompt of {task['id']}")
+        prompt += PROMPT_PAD_NOTE + filler
     system = SYSTEM + (f"\n\n{Path(args.system_extra).read_text().strip()}" if args.system_extra else "")
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     attempts = []
@@ -427,6 +441,8 @@ def solve(task: dict, args) -> dict:
                          "seconds": round(data["_seconds"], 1),
                          "completion_tokens": usage.get("completion_tokens"),
                          "prompt_tokens": usage.get("prompt_tokens"), "reply": reply,
+                         **({"cached_tokens": usage["prompt_tokens_details"].get("cached_tokens")}
+                            if usage.get("prompt_tokens_details") else {}),
                          **({"review": reviewed} if reviewed else {}), **({"feedback": checks} if checks else {}),
                          **({"feedback_draft": draft_checks} if draft_checks else {})})
         if replayed:
@@ -849,6 +865,12 @@ def main():
     parser.add_argument("--context-pad", type=int, default=0, metavar="TOKENS",
                         help="put about TOKENS tokens of unrelated text from --pad-dir in front of the task")
     parser.add_argument("--pad-dir", help="directory whose text files fill --context-pad (sorted path order)")
+    parser.add_argument("--repeat-prompt", choices=("first", "all", "review"),
+                        help="send a user message twice, a blank line apart: the writer's first prompt (first), every "
+                             "writer message (all, each round's new message is repeated once), or the reviewer's input")
+    parser.add_argument("--pad-prompt", metavar="FILE",
+                        help="add to the writer's first prompt a note and as many characters of FILE as "
+                             "--repeat-prompt first would add (length control)")
     parser.add_argument("--think-retry", action="store_true",
                         help="thinking on for the first writer call of attempts 2+ (both template keys), off otherwise")
     parser.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
