@@ -138,17 +138,19 @@ REVIEW_SYSTEM = (
 REPLAY: dict[str, dict] = {}  # --replay-first: task id -> stored result whose first attempts are reused
 VISIBLE: dict[str, list[str]] = {}  # --visible-tests: task id -> test names whose output the writer sees in live rounds
 FEEDBACK_EXTRA: dict[str, str] = {}  # --feedback-extra: task id -> text added to the feedback before the first live round
+REVIEW_EXTRA: dict[str, str] = {}  # --review-extra: task id -> text added to the reviewer's input on the replayed draft
 LOGPROBS: list[dict] = []  # --logprobs-from: one entry per writer call of the current task, for the side file
+COMMENT_STARTS = ("#", "//", "/*", "* ", "*/")
 PLACEBO_REVIEW = "A reviewer found problems. Re-check the file against the task and resubmit the complete file."
 
 
-def review(task_prompt: str, code: str, args) -> tuple[str, float]:
+def review(task_prompt: str, code: str, args, extra: str = "") -> tuple[str, float]:
     """Independent review by another model: sees only the task and the code, answers OK or a few defect lines."""
     if args.review_placebo:
         return PLACEBO_REVIEW, 0.0
     numbered = "\n".join(f"{i:4} {line}" for i, line in enumerate(code.splitlines(), 1))
     body = {"messages": [{"role": "system", "content": REVIEW_SYSTEM},
-                         {"role": "user", "content": f"Task: {task_prompt}\n\n{numbered}"}],
+                         {"role": "user", "content": f"Task: {task_prompt}\n\n{numbered}" + (f"\n\n{extra}" if extra else "")}],
             "max_tokens": args.review_max_tokens, "temperature": args.review_temperature, "seed": args.seed,
             "chat_template_kwargs": {"enable_thinking": args.review_think, "thinking": args.review_think}}
     if args.review_model:
@@ -348,16 +350,19 @@ def solve(task: dict, args) -> dict:
     stored = REPLAY[task["id"]]["attempts"] if REPLAY else []
     n_replay = min(args.replay_attempts, len(stored)) if REPLAY else 0
     snapshots, best = [], None  # --keep-best: messages after each failed attempt; index of the best attempt so far
+    probes = None  # --probe-url: the inputs, written once per task
     for attempt in range(args.attempts):
         replayed = attempt < n_replay
+        draft = args.replay_draft and attempt == n_replay and attempt < len(stored)
         want_lp = bool(args.logprobs_from) and not replayed and attempt + 1 >= args.logprobs_from
         try:
-            if replayed:
+            if replayed or draft:
                 old = stored[attempt]
                 data = {"choices": [{"message": {"content": old["reply"]},
                                      "finish_reason": "length" if old.get("capped") else "stop"}],
                         "usage": {"completion_tokens": old.get("completion_tokens"),
-                                  "prompt_tokens": old.get("prompt_tokens")}, "_seconds": old["seconds"]}
+                                  "prompt_tokens": old.get("prompt_tokens")},
+                        "_seconds": 0.0 if draft else old["seconds"]}
             else:
                 data = chat(args.url, messages, args, think=args.think_retry and attempt > 0, logprobs=want_lp)
         except urllib.error.HTTPError as e:
@@ -380,10 +385,22 @@ def solve(task: dict, args) -> dict:
             code, reply, capped, reviewed, draft_checks = check_and_fix(task, code, reply, capped, messages, data,
                                                                         reviewed, args)
         if code is not None and (args.review_url or args.review_placebo) and args.review_when == "always" and not replayed:
-            verdict, review_seconds = review(task["prompt"].strip(), code, args)
-            reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1)}
+            extra = REVIEW_EXTRA.get(task["id"], "") if draft else ""
+            marks = {}
+            if args.review_marks:
+                found = least_sure_lines(reply, (choice.get("logprobs") or {}).get("content"), args.review_marks)
+                if isinstance(found, str):
+                    marks = {"marks_missing": found}
+                else:
+                    marks = {"marks": found[0]}
+                    extra = found[1]
+            verdict, review_seconds = review(task["prompt"].strip(), code, args, extra)
+            reviewed = {"verdict": verdict, "seconds": round(review_seconds, 1), **({"extra": extra} if extra else {}),
+                        **marks}
             data["_seconds"] += review_seconds
             if verdict.rstrip(".").upper() != "OK":
+                if args.test_draft:
+                    reviewed.update(draft_passed=run_tests(task, code)[0], draft_reply=reply)
                 messages += [{"role": "assistant", "content": reply},
                              {"role": "user", "content": f"A reviewer reported:\n```\n{verdict}\n```\nFix the real defects "
                                                          f"(ignore findings that are wrong) and reply with the corrected "
@@ -414,8 +431,29 @@ def solve(task: dict, args) -> dict:
                          **({"feedback_draft": draft_checks} if draft_checks else {})})
         if replayed:
             attempts[-1]["replayed"] = True
+        if draft:
+            attempts[-1]["draft_replayed"] = {"reply": stored[attempt]["reply"], "seconds": stored[attempt]["seconds"]}
         if per_test is not None:
             attempts[-1]["tests"] = {name: ok for name, ok, _ in per_test}
+        if args.probe_url and not replayed or args.probe_url and attempt + 1 == n_replay:
+            # no hidden test output reaches the writer: it sees what its file does on the probe inputs; the run stops
+            # when it returns the file unchanged (the hidden tests only score)
+            if attempt >= max(n_replay, 1) and code is not None and code.strip() == (extract_code(attempts[-2]["reply"]) or "").strip():
+                attempts[-1]["unchanged"] = True
+                break
+            if attempt == args.attempts - 1:
+                break
+            if code is None:
+                ask = f"{output}\nReply with the complete `{task['file']}`."
+            else:
+                if probes is None:
+                    probes = make_probes(task, args)
+                if not probes["inputs"]:
+                    break
+                attempts[-1]["probe_runs"] = run_probes(task, code, probes["inputs"])
+                ask = PROBE_FIX.format(runs=probe_text(attempts[-1]["probe_runs"]), file=task["file"])
+            messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": ask}]
+            continue
         if passed:
             break
         feedback = output
@@ -440,23 +478,256 @@ def solve(task: dict, args) -> dict:
         if attempt + 1 == n_replay and task["id"] in FEEDBACK_EXTRA:
             note += FEEDBACK_EXTRA[task["id"]].strip() + "\n"
             attempts[-1]["feedback_extra"] = FEEDBACK_EXTRA[task["id"]].strip()
+        cut = FEEDBACK_CHARS
+        if args.regressed_tests and attempt + 1 >= n_replay and attempt < args.attempts - 1 and "tests" in attempts[-1]:
+            now = attempts[-1]["tests"]
+            names = sorted({n for a in attempts[:-1] for n, ok in a.get("tests", {}).items() if ok}
+                           - {n for n, ok in now.items() if ok})
+            if names:
+                block = f"These tests passed in an earlier round and fail now: {', '.join(names)}."
+                note += block + "\n"
+                cut -= len(block) + 1
+                attempts[-1]["regressed"] = names
+        if args.fresh_start and attempt + 1 == n_replay:
+            messages = [messages[0], {"role": "user", "content": f"{prompt}\n\n{FRESH_NOTE.format(output=feedback[-cut:])}"}]
+            attempts[-1]["fresh_start"] = True
+            continue
         messages += [{"role": "assistant", "content": reply},
-                     {"role": "user", "content": f"The tests failed:\n```\n{feedback[-FEEDBACK_CHARS:]}\n```\n{note}"
+                     {"role": "user", "content": f"The tests failed:\n```\n{feedback[-cut:]}\n```\n{note}"
                                                  f"Reply with the corrected complete `{task['file']}`."}]
         snapshots.append(list(messages))
+        kb = stored[attempt].get("keep_best") if args.keep_best and replayed and attempt + 1 < n_replay else None
+        if kb:
+            # replaying a run that had the guard: its later replies came from the best attempt's history
+            messages = list(snapshots[kb["back_to_attempt"] - 1])
+            attempts[-1]["keep_best"] = kb
         if best is None or test_fraction(attempts[-1]) >= test_fraction(attempts[best]):
             best = attempt
         elif args.keep_best and n_replay <= attempt + 1 < args.attempts:
             # the next round starts from the best version so far and its failing output, not from this rewrite
             messages = list(snapshots[best])
             attempts[-1]["keep_best"] = {"back_to_attempt": best + 1}
-    return {"id": task["id"], "lang": task["lang"], "attempts": attempts}
+    return {"id": task["id"], "lang": task["lang"], "attempts": attempts, **({"probes": probes} if probes else {})}
+
+
+def least_sure_lines(reply: str, content: list[dict] | None, n: int) -> tuple[list[int], str] | str:
+    """The n lines of the reply's last code block (as the reviewer numbers them) with the lowest mean token logprob,
+    blank and comment-only lines left out, and the sentence naming them for the reviewer; or why there are none."""
+    if not content:
+        return "no logprobs in the reply"
+    # the reply has the think tags removed (the model can still think under --no-think); the tokens keep them
+    tokens = [(t["token"].replace("<think>", "").replace("</think>", ""), t["logprob"]) for t in content]
+    starts, pos, i = [], 0, 0
+    while i < len(tokens) and pos < len(reply):
+        tok = tokens[i][0]
+        if "\ufffd" not in tok:
+            if not reply.startswith(tok, pos):
+                return "token text does not match the reply"
+            starts.append(pos)
+            pos += len(tok)
+            i += 1
+            continue
+        # byte tokens of a split multi-byte character decode to U+FFFD each: the run covers the reply characters up
+        # to where the next whole token matches
+        j = i
+        while j < len(tokens) and "\ufffd" in tokens[j][0]:
+            j += 1
+        nxt = tokens[j][0] if j < len(tokens) else ""
+        end = reply.find(nxt, pos + 1) if nxt else len(reply)
+        if end < 0 or end - pos > 4 * (j - i):
+            return "token text does not match the reply"
+        starts.extend([pos] * (j - i))
+        pos, i = end, j
+    if pos < len(reply):
+        return "token text does not match the reply"
+    clean = re.sub(r"<think>.*?</think>", lambda m: " " * len(m[0]), reply, flags=re.S)
+    blocks = list(re.finditer(r"```[^\n]*\n(.*?)```", clean, flags=re.S))
+    if not blocks:
+        return "no fenced code block"
+    start, end = blocks[-1].span(1)
+    src = reply[start:end].split("\n")
+    lines: dict[int, list[float]] = {}
+    for p, (_, lp) in zip(starts, tokens):
+        if start <= p < end:
+            lines.setdefault(reply.count("\n", start, p), []).append(lp)
+    lines = {k: v for k, v in lines.items() if src[k].strip() and not src[k].strip().startswith(COMMENT_STARTS)}
+    if not lines:
+        return "no scored code lines"
+    worst = sorted(sorted(lines, key=lambda k: sum(lines[k]) / len(lines[k]))[:n])
+    shown = "; ".join(f"line {k + 1}: `{src[k].strip()}`" for k in worst)
+    return ([k + 1 for k in worst], f"The writer was least sure about these {len(worst)} lines when writing the file. "
+                                    f"Check them first, then the rest: {shown}.")
 
 
 def keep_logprobs(task_id: str, attempt: int, call: str, choice: dict):
     content = (choice.get("logprobs") or {}).get("content")
     LOGPROBS.append({"task": task_id, "attempt": attempt + 1, "call": call,
                      "logprobs": [[t.get("token"), t.get("logprob")] for t in content] if content else None})
+
+
+FRESH_NOTE = "An earlier attempt failed these tests:\n```\n{output}\n```\nWrite the file again from the start."
+PROBE_SYSTEM = (
+    "You get a programming task. Write up to {n} inputs that exercise the cases the task text names, edge cases and "
+    "error cases first. Do not write expected results and do not write a solution. Answer with one fenced ```json "
+    "block holding a JSON list and nothing else. {form}"
+)
+PROBE_FORMS = {
+    "python": "Each item is {{\"code\": \"<Python lines>\"}}. The lines run after `from {mod} import *` in an empty "
+              "directory (create any files the input needs in the code); if the last line is an expression, its value "
+              "is printed with repr().",
+    "bash": "Each item is {{\"args\": [<arguments>], \"stdin\": \"<text or empty>\", \"files\": {{\"<relative path>\": "
+            "\"<content>\"}}, \"setup\": \"<bash commands or empty>\"}}. The harness creates the files and runs the "
+            "setup commands in an empty directory, then runs `bash {file} <arguments>` there with the stdin.",
+    "kotlin": "Each item is {{\"code\": \"<Kotlin statements>\"}}. The statements are the body of a function in the "
+              "default package, compiled together with `{file}`; the value of the last line is printed with println. "
+              "Standard library only.",
+}
+PROBE_FIX = ("Here is what your file does on these inputs:\n\n{runs}\n\nCompare each result with the task text. If one "
+             "is wrong, fix the file and reply with the corrected complete `{file}`. If all are right, return the file "
+             "unchanged.")
+PROBE_TIMEOUT = 10
+PROBE_CHARS = 600
+
+
+def make_probes(task: dict, args) -> dict:
+    """Inputs written by --probe-url from the task text alone (once per task, the same for every round)."""
+    form = PROBE_FORMS[task["lang"]].format(mod=Path(task["file"]).stem, file=task["file"])
+    body = {"messages": [{"role": "system", "content": PROBE_SYSTEM.format(n=args.probe_count, form=form)},
+                         {"role": "user", "content": f"Task: {task['prompt'].strip()}"}],
+            "max_tokens": args.probe_max_tokens, "temperature": args.review_temperature, "seed": args.seed,
+            "chat_template_kwargs": {"enable_thinking": False, "thinking": False}}
+    if args.probe_model:
+        body["model"] = args.probe_model
+    headers = {"Content-Type": "application/json"}
+    if os.environ.get("CODING_EVAL_PROBE_KEY"):
+        headers["Authorization"] = f"Bearer {os.environ['CODING_EVAL_PROBE_KEY']}"
+    req = urllib.request.Request(f"{args.probe_url}/v1/chat/completions", json.dumps(body).encode(), headers)
+    start = time.monotonic()
+    with urllib.request.urlopen(req, timeout=3600) as resp:
+        data = json.load(resp)
+    reply = data["choices"][0]["message"].get("content") or ""
+    out = {"reply": reply, "seconds": round(time.monotonic() - start, 1), "inputs": []}
+    try:
+        items = json.loads(extract_code(reply) or reply)
+    except json.JSONDecodeError as e:
+        return {**out, "error": f"not JSON: {e}"}
+    key = "args" if task["lang"] == "bash" else "code"
+    ok = [i for i in items if isinstance(i, dict) and key in i] if isinstance(items, list) else []
+    if len(ok) != (len(items) if isinstance(items, list) else -1):
+        out["error"] = f"{len(ok)} usable items"
+    return {**out, "inputs": ok[:args.probe_count]}
+
+
+KOTLIN_PROBE = "fun ceProbe{i}(): Any? = run {{\n{code}\n}}\n"
+
+
+def kotlin_probe_jar(task: dict, code: str, inputs: list[dict], base: Path, name: str) -> Path | str:
+    """The file and a main that runs input number args[0], compiled to one jar; or the compiler output."""
+    src = base / f"k{name}"
+    src.mkdir()
+    (src / task["file"]).write_text(code)
+    calls = "".join(f"        \"{i}\" -> ceProbe{i}()\n" for i in range(len(inputs)))
+    (src / "CeProbe.kt").write_text("".join(KOTLIN_PROBE.format(i=i, code=p["code"]) for i, p in enumerate(inputs))
+                                    + f"fun main(args: Array<String>) {{\n    println(when (args[0]) {{\n{calls}"
+                                    "        else -> null\n    })\n}\n")
+    ok, out = run_check(["kotlinc", task["file"], "CeProbe.kt", "-include-runtime", "-nowarn", "-d", "p.jar"], src, 300)
+    return src / "p.jar" if ok and (src / "p.jar").exists() else out
+
+
+def run_probes(task: dict, code: str, inputs: list[dict]) -> list[dict]:
+    """Each input run against the file in its own empty directory: exit code, stdout and stderr (cut)."""
+    runs = []
+    with tempfile.TemporaryDirectory(prefix=f"probe-{task['id']}-") as tmp:
+        base = Path(tmp)
+        jar = None
+        if task["lang"] == "kotlin":
+            jar = kotlin_probe_jar(task, code, inputs, base, "all")
+            if isinstance(jar, str):
+                # one input that does not compile should not hide the others: compile each alone
+                jars = [kotlin_probe_jar(task, code, [p], base, str(i)) for i, p in enumerate(inputs)]
+        for i, p in enumerate(inputs):
+            work = base / f"in{i}"
+            work.mkdir()
+            stdin = None
+            if task["lang"] == "python":
+                (work / task["file"]).write_text(code)
+                (work / "ce_probe.py").write_text(PYTHON_PROBE.format(mod=Path(task["file"]).stem))
+                (work / "ce_input.py").write_text(str(p["code"]))
+                cmd = ["python3", "-s", "-E", "ce_probe.py"]
+            elif task["lang"] == "bash":
+                (work / task["file"]).write_text(code)
+                files = p.get("files") or {}
+                for name, text in (files.items() if isinstance(files, dict) else []):
+                    path = (work / str(name)).resolve()
+                    if work.resolve() in path.parents:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(str(text))
+                if p.get("setup"):
+                    ok, out = run_check(["bash", "-c", str(p["setup"])], work, PROBE_TIMEOUT)
+                    if not ok:
+                        runs.append({"input": p, "exit": None, "stdout": "", "stderr": f"setup failed:\n{out[-PROBE_CHARS:]}"})
+                        continue
+                cmd = ["bash", task["file"], *map(str, p["args"] if isinstance(p["args"], list) else [p["args"]])]
+                stdin = str(p.get("stdin") or "")
+            else:
+                one = jar if not isinstance(jar, str) else jars[i]
+                if isinstance(one, str):
+                    runs.append({"input": p, "exit": None, "stdout": "", "stderr": f"compile error:\n{one[-PROBE_CHARS:]}"})
+                    continue
+                cmd = ["java", "-jar", str(one), str(i if one is jar else 0)]
+            try:
+                proc = subprocess.Popen(cmd, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, start_new_session=True)
+                try:
+                    out, err = proc.communicate(stdin, timeout=PROBE_TIMEOUT)
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    out, err = proc.communicate()
+                    rc, err = None, f"{err}\ntimed out after {PROBE_TIMEOUT} s"
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            runs.append({"input": p, "exit": rc, "stdout": out[-PROBE_CHARS:], "stderr": err[-PROBE_CHARS:]})
+    return runs
+
+
+PYTHON_PROBE = """import ast
+from {mod} import *
+src = open("ce_input.py").read()
+tree = ast.parse(src)
+last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
+exec(compile(tree, "ce_input.py", "exec"))
+if last is not None:
+    print(repr(eval(compile(ast.Expression(last.value), "ce_input.py", "eval"))))
+"""
+
+
+def probe_text(runs: list[dict]) -> str:
+    parts = []
+    for k, r in enumerate(runs, 1):
+        p = r["input"]
+        if "code" in p:
+            shown = f"```\n{p['code']}\n```"
+        else:
+            shown = f"arguments: {json.dumps(p.get('args'))}"
+            for name, text in (p["files"].items() if isinstance(p.get("files"), dict) else []):
+                shown += f"\nfile {name}:\n```\n{text}\n```"
+            if p.get("setup"):
+                shown += f"\nsetup: `{p['setup']}`"
+            if p.get("stdin"):
+                shown += f"\nstdin:\n```\n{p['stdin']}\n```"
+        if r["exit"] is not None:
+            result = f"exit code {r['exit']}"
+        elif r["stderr"].startswith(("setup failed", "compile error")):
+            result = "this input could not be run"
+        else:
+            result = "did not finish"
+        parts.append(f"Input {k}:\n{shown}\nResult: {result}\nstdout:\n```\n{r['stdout']}\n```\n"
+                     f"stderr:\n```\n{r['stderr']}\n```")
+    return "\n\n".join(parts)
 
 
 def test_fraction(attempt: dict) -> float:
@@ -540,6 +811,36 @@ def main():
                         help="record each attempt's per-test results (the helpers' CE_TEST_REPORT) as `tests`")
     parser.add_argument("--feedback-extra", metavar="JSON",
                         help="{task id: text}: added to the test feedback that leads into the first live attempt")
+    parser.add_argument("--replay-draft", action="store_true",
+                        help="with --replay-first: the stored reply of the first attempt after the replayed ones is "
+                             "the draft of a live attempt (no writer call; review and revision run live on it, its own "
+                             "time is not counted); recorded as draft_replayed")
+    parser.add_argument("--review-extra", metavar="JSON",
+                        help="with --replay-draft: {task id: text} added at the end of the reviewer's input on the draft")
+    parser.add_argument("--review-marks", type=int, default=0, metavar="N",
+                        help="name the N lines of each live draft the writer was least sure about (lowest mean token "
+                             "logprob of the draft call; blank and comment-only lines left out) at the end of the "
+                             "reviewer's input; needs --logprobs-from 1 and --review-when always; recorded as marks, "
+                             "or marks_missing with the reason")
+    parser.add_argument("--test-draft", action="store_true",
+                        help="when a review leads to a revision, run the hidden tests on the draft first (not shown to "
+                             "anyone, not timed); recorded in the review as draft_passed and draft_reply")
+    parser.add_argument("--fresh-start", action="store_true",
+                        help="with --replay-first: the first live attempt starts a new conversation, the task and a note "
+                             "with the last replayed attempt's failing test output (FRESH_NOTE), no earlier code")
+    parser.add_argument("--regressed-tests", action="store_true",
+                        help="feedback into a live attempt ends with the names of the tests that passed in an earlier "
+                             "attempt and fail now, within the usual size limit (recorded as regressed; implies "
+                             "--test-report)")
+    parser.add_argument("--probe-url", help="no hidden test output reaches the writer: this model writes up to "
+                                            "--probe-count inputs from the task text once per task; after each attempt "
+                                            "the writer sees what its file does on them; a run stops when the writer "
+                                            "returns the file unchanged; the hidden tests only score (key: env "
+                                            "CODING_EVAL_PROBE_KEY)")
+    parser.add_argument("--probe-model", help="probe model name for router-mode servers")
+    parser.add_argument("--probe-key-file", help="file with the API key for --probe-url")
+    parser.add_argument("--probe-count", type=int, default=8)
+    parser.add_argument("--probe-max-tokens", type=int, default=3000)
     parser.add_argument("--out-dir", default=str(ROOT / "results"), help="where result files go")
     parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
     parser.add_argument("--review-placebo", action="store_true",
@@ -575,9 +876,14 @@ def main():
     if args.replay_first:
         stored = json.loads(Path(args.replay_first).read_text())
         sa = stored["args"]
-        if args.replay_attempts == 1:
+        if args.replay_attempts <= 1:
             if sa.get("review_url") or sa.get("review_placebo") or (sa.get("feedback") or "off") != "off":
                 parser.error("--replay-first needs a solo run without review or --feedback")
+        elif args.review_when == "test-fail":
+            # this review only runs before live attempts, so the replayed ones come from a run without any review
+            if sa.get("review_url") or sa.get("review_placebo") or (sa.get("feedback") or "off") != args.feedback:
+                parser.error("--review-when test-fail with --replay-attempts 2+ needs a stored run without review and "
+                             "with the same --feedback")
         elif ((sa.get("review_model") if sa.get("review_url") else None) != (args.review_model if args.review_url else None)
               or bool(sa.get("review_placebo")) != args.review_placebo
               or (sa.get("feedback") or "off") != args.feedback or (sa.get("review_when") or "always") != args.review_when):
@@ -589,6 +895,26 @@ def main():
         if not args.replay_first:
             parser.error("--feedback-extra needs --replay-first")
         FEEDBACK_EXTRA.update(json.loads(Path(args.feedback_extra).read_text()))
+    if args.replay_draft and not (args.replay_first and (args.review_url or args.review_placebo)
+                                  and args.review_when == "always"):
+        parser.error("--replay-draft needs --replay-first, a reviewer and --review-when always")
+    if args.review_extra:
+        if not args.replay_draft:
+            parser.error("--review-extra needs --replay-draft")
+        REVIEW_EXTRA.update(json.loads(Path(args.review_extra).read_text()))
+    if args.review_marks and not (args.logprobs_from == 1 and (args.review_url or args.review_placebo)
+                                  and args.review_when == "always" and not args.replay_draft):
+        parser.error("--review-marks needs --logprobs-from 1, a reviewer, --review-when always and no --replay-draft")
+    if args.fresh_start and (not args.replay_first or args.keep_best or args.review_url or args.visible_tests):
+        parser.error("--fresh-start needs --replay-first and no --keep-best, reviewer or --visible-tests")
+    if args.regressed_tests:
+        args.test_report = True
+    if args.probe_url and (args.review_url or args.review_placebo or args.keep_best or args.visible_tests
+                           or args.feedback != "off" or args.fresh_start or args.regressed_tests):
+        parser.error("--probe-url goes without reviewer, --keep-best, --visible-tests, --feedback, --fresh-start "
+                     "and --regressed-tests")
+    if args.probe_key_file:
+        os.environ["CODING_EVAL_PROBE_KEY"] = Path(args.probe_key_file).read_text().strip()
     if args.replay_attempts > 1 and not args.replay_first:
         parser.error("--replay-attempts needs --replay-first")
     if args.key_file:
