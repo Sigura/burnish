@@ -24,6 +24,10 @@ RUNNERS = {
     "python": (["python3", "-s", "-E", "test.py"], "_runner.py", "python3"),
     "bash": (["bash", "test.sh"], "assert.sh", "bash"),
     "kotlin": (["bash", "test.sh"], "TestKit.kt", "kotlinc"),
+    "javascript": (["node", "test.js"], "testkit.js", "node"),
+    "c": (["bash", "test.sh"], "testkit.h", "gcc"),
+    "cpp": (["bash", "test.sh"], "testkit.h", "g++"),
+    "glsl": (["python3", "-s", "-E", "test.py"], "glslkit.py", "python3"),
 }
 SAMPLING = ("top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
 TEST_TIMEOUT = 60
@@ -47,11 +51,11 @@ def extract_code(reply: str) -> str | None:
     return blocks[-1] if blocks else None
 
 
-def run_test_cmd(cmd: list[str], work: Path, timeout: int = TEST_TIMEOUT) -> subprocess.CompletedProcess:
+def run_test_cmd(cmd: list[str], work: Path, timeout: int = TEST_TIMEOUT, env: dict | None = None) -> subprocess.CompletedProcess:
     """subprocess.run with the tests in their own process group, killed as a whole afterwards: a timeout alone kills
     only the test runner, and a solution it started kept running (one awk grew to 82 GB)."""
     proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True)
+                            start_new_session=True, env={**os.environ, **env} if env else None)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -66,19 +70,33 @@ def run_test_cmd(cmd: list[str], work: Path, timeout: int = TEST_TIMEOUT) -> sub
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def run_tests(task: dict, code: str) -> tuple[bool, str]:
+def run_tests(task: dict, code: str, only: list[str] | None = None, report: list | None = None) -> tuple[bool, str]:
+    """only: run just these test names (the helpers read CE_TESTS_ONLY). report: gets one (name, passed, line) per
+    test that ran (CE_TEST_REPORT; line is the bash caller line, 0 elsewhere)."""
     cmd, helper, _ = RUNNERS[task["lang"]]
-    with tempfile.TemporaryDirectory(prefix=f"ce-{task['id']}-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"ce-{task['id']}-") as tmp, \
+            tempfile.TemporaryDirectory(prefix="ce-ctl-") as ctl:
         work = Path(tmp)
         shutil.copy(ROOT / "lib" / helper, work / helper)
         for f in task["dir"].iterdir():
             if f.name.lower().startswith(("test", "fixture")):
                 shutil.copy(f, work / f.name)
         (work / task["file"]).write_text(code)
+        env = {}
+        if only is not None:
+            env["CE_TESTS_ONLY"] = str(Path(ctl) / "only.txt")
+            Path(env["CE_TESTS_ONLY"]).write_text("".join(f"{n}\n" for n in only))
+        if report is not None:
+            env["CE_TEST_REPORT"] = str(Path(ctl) / "report.tsv")
         try:
-            proc = run_test_cmd(cmd, work)
+            proc = run_test_cmd(cmd, work, env=env)
         except subprocess.TimeoutExpired:
             return False, f"tests timed out after {TEST_TIMEOUT} s"
+        finally:
+            if report is not None and Path(env["CE_TEST_REPORT"]).exists():
+                for row in Path(env["CE_TEST_REPORT"]).read_text().splitlines():
+                    status, name, line = row.split("\t")
+                    report.append((name, status == "PASS", int(line)))
         output = (proc.stdout + proc.stderr).strip()
         return proc.returncode == 0, output
 
@@ -118,6 +136,8 @@ REVIEW_SYSTEM = (
 
 
 REPLAY: dict[str, dict] = {}  # --replay-first: task id -> stored result whose first attempts are reused
+VISIBLE: dict[str, list[str]] = {}  # --visible-tests: task id -> test names whose output the writer sees in live rounds
+FEEDBACK_EXTRA: dict[str, str] = {}  # --feedback-extra: task id -> text added to the feedback before the first live round
 LOGPROBS: list[dict] = []  # --logprobs-from: one entry per writer call of the current task, for the side file
 PLACEBO_REVIEW = "A reviewer found problems. Re-check the file against the task and resubmit the complete file."
 
@@ -379,11 +399,12 @@ def solve(task: dict, args) -> dict:
         if args.feedback != "off" and not replayed:
             code, reply, capped, reviewed, checks = check_and_fix(task, code, reply, capped, messages, data, reviewed,
                                                                   args)
+        per_test = [] if task["id"] in VISIBLE or args.test_report else None
         if code is None:
             passed = False
             output = f"reply cut off at --max-tokens {args.max_tokens}" if capped else "no fenced code block in the reply"
         else:
-            passed, output = run_tests(task, code)
+            passed, output = run_tests(task, code, report=per_test)
         usage = data.get("usage", {})
         attempts.append({"passed": passed, "capped": capped, "output": output[-FEEDBACK_CHARS:],
                          "seconds": round(data["_seconds"], 1),
@@ -393,8 +414,20 @@ def solve(task: dict, args) -> dict:
                          **({"feedback_draft": draft_checks} if draft_checks else {})})
         if replayed:
             attempts[-1]["replayed"] = True
+        if per_test is not None:
+            attempts[-1]["tests"] = {name: ok for name, ok, _ in per_test}
         if passed:
             break
+        feedback = output
+        if task["id"] in VISIBLE and attempt + 1 >= n_replay and attempt < args.attempts - 1:
+            # the next round is live: it sees only the visible tests; when they all pass the run stops as it would
+            # without hidden tests
+            if code is not None:
+                visible_ok, feedback = run_tests(task, code, only=VISIBLE[task["id"]])
+                attempts[-1]["visible_output"] = feedback[-FEEDBACK_CHARS:]
+                if visible_ok:
+                    attempts[-1]["visible_passed"] = True
+                    break
         note = ""
         if (args.review_when == "test-fail" and code is not None and attempt < args.attempts - 1
                 and attempt + 1 >= n_replay):
@@ -404,8 +437,11 @@ def solve(task: dict, args) -> dict:
             attempts[-1]["seconds"] = round(attempts[-1]["seconds"] + review_seconds, 1)
             if verdict.rstrip(".").upper() != "OK":
                 note = f"A reviewer who saw the failure reported:\n```\n{verdict}\n```\n"
+        if attempt + 1 == n_replay and task["id"] in FEEDBACK_EXTRA:
+            note += FEEDBACK_EXTRA[task["id"]].strip() + "\n"
+            attempts[-1]["feedback_extra"] = FEEDBACK_EXTRA[task["id"]].strip()
         messages += [{"role": "assistant", "content": reply},
-                     {"role": "user", "content": f"The tests failed:\n```\n{output[-FEEDBACK_CHARS:]}\n```\n{note}"
+                     {"role": "user", "content": f"The tests failed:\n```\n{feedback[-FEEDBACK_CHARS:]}\n```\n{note}"
                                                  f"Reply with the corrected complete `{task['file']}`."}]
         snapshots.append(list(messages))
         if best is None or test_fraction(attempts[-1]) >= test_fraction(attempts[best]):
@@ -496,6 +532,14 @@ def main():
     parser.add_argument("--logprobs-from", type=int, default=0, metavar="N",
                         help="request token logprobs for the writer calls of attempts N and later; stored in "
                              "<result>-logprobs.jsonl next to the result")
+    parser.add_argument("--visible-tests", metavar="JSON",
+                        help="{task id: {\"visible\": [test names]}}: after the replayed attempts the writer sees only "
+                             "the output of these tests (a run stops when they all pass); scoring uses all tests, and "
+                             "each attempt records per-test results")
+    parser.add_argument("--test-report", action="store_true",
+                        help="record each attempt's per-test results (the helpers' CE_TEST_REPORT) as `tests`")
+    parser.add_argument("--feedback-extra", metavar="JSON",
+                        help="{task id: text}: added to the test feedback that leads into the first live attempt")
     parser.add_argument("--out-dir", default=str(ROOT / "results"), help="where result files go")
     parser.add_argument("--system-extra", help="file whose text is appended to the writer's system prompt (rules)")
     parser.add_argument("--review-placebo", action="store_true",
@@ -539,6 +583,12 @@ def main():
               or (sa.get("feedback") or "off") != args.feedback or (sa.get("review_when") or "always") != args.review_when):
             parser.error("--replay-attempts 2+ needs a stored run with the same review and --feedback settings")
         REPLAY.update({r["id"]: r for r in stored["results"]})
+    if args.visible_tests:
+        VISIBLE.update({k: v["visible"] for k, v in json.loads(Path(args.visible_tests).read_text()).items()})
+    if args.feedback_extra:
+        if not args.replay_first:
+            parser.error("--feedback-extra needs --replay-first")
+        FEEDBACK_EXTRA.update(json.loads(Path(args.feedback_extra).read_text()))
     if args.replay_attempts > 1 and not args.replay_first:
         parser.error("--replay-attempts needs --replay-first")
     if args.key_file:
@@ -634,7 +684,9 @@ def main():
 
 
 TOOL_COMMANDS = {"python3": ["python3", "--version"], "bash": ["bash", "--version"], "awk": ["awk", "-W", "version"],
-                 "kotlinc": ["kotlinc", "-version"], "java": ["java", "-version"]}
+                 "kotlinc": ["kotlinc", "-version"], "java": ["java", "-version"], "node": ["node", "--version"],
+                 "gcc": ["gcc", "--version"], "g++": ["g++", "--version"],
+                 "glslangValidator": ["glslangValidator", "--version"]}
 
 
 def tool_versions() -> dict[str, str | None]:
