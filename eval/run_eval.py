@@ -10,12 +10,12 @@ from datetime import datetime
 from pathlib import Path
 
 from burnish.config import load_config
-from burnish.engine import LlamaEngine
+from burnish.engine import LlamaEngine, ServerEngine
 from burnish.languagetool import LanguageToolClient, LanguageToolError
 from burnish.models import ModelStore
 from burnish.pipeline import Pipeline, char_ratio
 from burnish.protect import protected_spans
-from burnish.selector import ModelSelector, selection_from_tier
+from burnish.selector import ModelSelector, ServerSelector, selection_from_tier
 
 ROOT = Path(__file__).parent
 GPU_TARGET_SECONDS = 3.0
@@ -191,13 +191,15 @@ def main() -> None:
         cases = [json.loads(line) for line in f if line.strip()][: args.limit]
 
     cfg = load_config()
-    llm = LlamaEngine(cfg.engine, ModelStore(cfg))
+    server = cfg.local_server
+    llm = ServerEngine(server) if server.url else LlamaEngine(cfg.engine, ModelStore(cfg))
     lt = LanguageToolClient(cfg.languagetool)
     try:
         lt.check("ok")
     except LanguageToolError as e:
         raise SystemExit(f"{e}\nStart it with: systemctl --user start burnish-languagetool")
-    pipeline = Pipeline(cfg, llm, lt, ModelSelector(cfg.selection, llm.vram_mb))
+    selector = ServerSelector(server.model) if server.url else ModelSelector(cfg.selection, llm.vram_mb)
+    pipeline = Pipeline(cfg, llm, lt, selector)
     installed = llm.installed()
 
     results: dict[str, dict] = {}
@@ -222,7 +224,12 @@ def main() -> None:
             measured[model] = evaluate_candidate(pipeline, llm, rows, cases, base, model, results)
         picks.append((label, measured, target))
 
-    if not args.no_gpu and not llm.supports_gpu():
+    if server.url:
+        # [local_server] replaces the tiers: its one model is what the service would use.
+        label = f"local server {server.url}"
+        measured = {server.model: evaluate_candidate(pipeline, llm, rows, cases, selector.select(), server.model, results)}
+        picks.append((label, measured, GPU_TARGET_SECONDS))
+    elif not args.no_gpu and not llm.supports_gpu():
         print("|   skipped GPU tiers: llama.cpp was built without GPU support")
     elif not args.no_gpu:
         for tier in cfg.selection.gpu_tiers:
@@ -235,7 +242,7 @@ def main() -> None:
                 print(f"|   skipped GPU tier >= {tier.min_free_vram_mb} MiB: free VRAM {free}")
                 continue
             run_tier(f"GPU tier >= {tier.min_free_vram_mb} MiB (GPU {base.gpu})", tier, base, GPU_TARGET_SECONDS)
-    if not args.no_cpu:
+    if not args.no_cpu and not server.url:
         run_tier("CPU tier", cfg.selection.cpu, selection_from_tier(cfg.selection.cpu, False), CPU_TARGET_SECONDS)
 
     print("\nSuggested defaults (best exact match within the latency target):")

@@ -156,3 +156,19 @@ class ModelSelector:
 
     def invalidate(self) -> None:
         self._cached = None
+
+
+class ServerSelector:
+    """[local_server]: always its model, which counts as on the GPU so it goes before DeepSeek."""
+
+    def __init__(self, model: str):
+        self.selection = Selection(model, 0, True)
+
+    def available_gpus(self) -> list[tuple[int, int, int]]:
+        return []
+
+    def select(self, model: str | None = None) -> Selection:
+        return replace(self.selection, model=model) if model else self.selection
+
+    def invalidate(self) -> None:
+        pass
