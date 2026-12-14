@@ -125,7 +125,7 @@ def chat(url: str, messages: list[dict], args, think: bool = False, logprobs: bo
         headers["Authorization"] = f"Bearer {os.environ['CODING_EVAL_API_KEY']}"
     req = urllib.request.Request(f"{url}/v1/chat/completions", json.dumps(body).encode(), headers)
     start = time.monotonic()
-    with urllib.request.urlopen(req, timeout=3600) as resp:
+    with urllib.request.urlopen(req, timeout=7200) as resp:
         data = json.load(resp)
     data["_seconds"] = time.monotonic() - start
     return data
@@ -167,7 +167,7 @@ def review(task_prompt: str, code: str, args, extra: str = "") -> tuple[str, flo
         headers["Authorization"] = f"Bearer {os.environ['CODING_EVAL_REVIEW_KEY']}"
     req = urllib.request.Request(f"{args.review_url}/v1/chat/completions", json.dumps(body).encode(), headers)
     start = time.monotonic()
-    with urllib.request.urlopen(req, timeout=3600) as resp:
+    with urllib.request.urlopen(req, timeout=7200) as resp:
         data = json.load(resp)
     return (data["choices"][0]["message"].get("content") or "").strip(), time.monotonic() - start
 
@@ -619,7 +619,7 @@ def make_probes(task: dict, args) -> dict:
         headers["Authorization"] = f"Bearer {os.environ['CODING_EVAL_PROBE_KEY']}"
     req = urllib.request.Request(f"{args.probe_url}/v1/chat/completions", json.dumps(body).encode(), headers)
     start = time.monotonic()
-    with urllib.request.urlopen(req, timeout=3600) as resp:
+    with urllib.request.urlopen(req, timeout=7200) as resp:
         data = json.load(resp)
     reply = data["choices"][0]["message"].get("content") or ""
     out = {"reply": reply, "seconds": round(time.monotonic() - start, 1), "inputs": []}
