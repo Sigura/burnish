@@ -32,6 +32,8 @@ RUNNERS = {
 SAMPLING = ("top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
 TEST_TIMEOUT = 60
 FEEDBACK_CHARS = 3000
+FEEDBACK_FLOOR = 1000  # test output kept when the regressed-tests note takes space
+REGRESSED_NAMES = 10
 
 
 def load_tasks(task_dir: Path, pattern: str, langs: set[str]) -> list[dict]:
@@ -70,9 +72,25 @@ def run_test_cmd(cmd: list[str], work: Path, timeout: int = TEST_TIMEOUT, env: d
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def run_tests(task: dict, code: str, only: list[str] | None = None, report: list | None = None) -> tuple[bool, str]:
+def parse_report(text: str) -> tuple[list[tuple[str, bool, int]], int]:
+    """CE_TEST_REPORT rows as (name, passed, line), and how many rows did not parse (cut off by a timeout kill)."""
+    rows, skipped = [], 0
+    for row in text.splitlines():
+        # status first and line last; a tab inside the test name stays in the name
+        status, _, rest = row.partition("\t")
+        name, _, line = rest.rpartition("\t")
+        if not name or not line.strip().isdigit():
+            skipped += 1
+            continue
+        rows.append((name, status == "PASS", int(line)))
+    return rows, skipped
+
+
+def run_tests(task: dict, code: str, only: list[str] | None = None, report: list | None = None,
+              skipped: list | None = None) -> tuple[bool, str]:
     """only: run just these test names (the helpers read CE_TESTS_ONLY). report: gets one (name, passed, line) per
-    test that ran (CE_TEST_REPORT; line is the bash caller line, 0 elsewhere)."""
+    test that ran (CE_TEST_REPORT; line is the bash caller line, 0 elsewhere). skipped: gets the count of report rows
+    that did not parse."""
     cmd, helper, _ = RUNNERS[task["lang"]]
     with tempfile.TemporaryDirectory(prefix=f"ce-{task['id']}-") as tmp, \
             tempfile.TemporaryDirectory(prefix="ce-ctl-") as ctl:
@@ -94,9 +112,10 @@ def run_tests(task: dict, code: str, only: list[str] | None = None, report: list
             return False, f"tests timed out after {TEST_TIMEOUT} s"
         finally:
             if report is not None and Path(env["CE_TEST_REPORT"]).exists():
-                for row in Path(env["CE_TEST_REPORT"]).read_text().splitlines():
-                    status, name, line = row.split("\t")
-                    report.append((name, status == "PASS", int(line)))
+                rows, bad = parse_report(Path(env["CE_TEST_REPORT"]).read_text())
+                report.extend(rows)
+                if skipped is not None:
+                    skipped.append(bad)
         output = (proc.stdout + proc.stderr).strip()
         return proc.returncode == 0, output
 
@@ -431,11 +450,12 @@ def solve(task: dict, args) -> dict:
             code, reply, capped, reviewed, checks = check_and_fix(task, code, reply, capped, messages, data, reviewed,
                                                                   args)
         per_test = [] if task["id"] in VISIBLE or args.test_report else None
+        bad_rows = []
         if code is None:
             passed = False
             output = f"reply cut off at --max-tokens {args.max_tokens}" if capped else "no fenced code block in the reply"
         else:
-            passed, output = run_tests(task, code, report=per_test)
+            passed, output = run_tests(task, code, report=per_test, skipped=bad_rows)
         usage = data.get("usage", {})
         attempts.append({"passed": passed, "capped": capped, "output": output[-FEEDBACK_CHARS:],
                          "seconds": round(data["_seconds"], 1),
@@ -451,6 +471,8 @@ def solve(task: dict, args) -> dict:
             attempts[-1]["draft_replayed"] = {"reply": stored[attempt]["reply"], "seconds": stored[attempt]["seconds"]}
         if per_test is not None:
             attempts[-1]["tests"] = {name: ok for name, ok, _ in per_test}
+        if sum(bad_rows):
+            attempts[-1]["report_rows_skipped"] = sum(bad_rows)
         if args.probe_url and not replayed or args.probe_url and attempt + 1 == n_replay:
             # no hidden test output reaches the writer: it sees what its file does on the probe inputs; the run stops
             # when it returns the file unchanged (the hidden tests only score)
@@ -495,14 +517,11 @@ def solve(task: dict, args) -> dict:
             note += FEEDBACK_EXTRA[task["id"]].strip() + "\n"
             attempts[-1]["feedback_extra"] = FEEDBACK_EXTRA[task["id"]].strip()
         cut = FEEDBACK_CHARS
-        if args.regressed_tests and attempt + 1 >= n_replay and attempt < args.attempts - 1 and "tests" in attempts[-1]:
-            now = attempts[-1]["tests"]
-            names = sorted({n for a in attempts[:-1] for n, ok in a.get("tests", {}).items() if ok}
-                           - {n for n, ok in now.items() if ok})
-            if names:
-                block = f"These tests passed in an earlier round and fail now: {', '.join(names)}."
+        if args.regressed_tests and attempt + 1 >= n_replay and attempt < args.attempts - 1:
+            names, block = regressed_note(attempts)
+            if block:
                 note += block + "\n"
-                cut -= len(block) + 1
+                cut = max(cut - len(block) - 1, FEEDBACK_FLOOR)
                 attempts[-1]["regressed"] = names
         if args.fresh_start and attempt + 1 == n_replay:
             messages = [messages[0], {"role": "user", "content": f"{prompt}\n\n{FRESH_NOTE.format(output=feedback[-cut:])}"}]
@@ -524,6 +543,21 @@ def solve(task: dict, args) -> dict:
             messages = list(snapshots[best])
             attempts[-1]["keep_best"] = {"back_to_attempt": best + 1}
     return {"id": task["id"], "lang": task["lang"], "attempts": attempts, **({"probes": probes} if probes else {})}
+
+
+def regressed_note(attempts: list[dict]) -> tuple[list[str], str]:
+    """Tests that passed in an earlier attempt and fail in the last one, and the note naming at most REGRESSED_NAMES
+    of them. Nothing when no test ran in the last attempt (crash, compile error, no code): its output says why."""
+    now = attempts[-1].get("tests")
+    if not now:
+        return [], ""
+    names = sorted({n for a in attempts[:-1] for n, ok in a.get("tests", {}).items() if ok}
+                   - {n for n, ok in now.items() if ok})
+    if not names:
+        return [], ""
+    shown = ", ".join(names[:REGRESSED_NAMES])
+    more = f" and {len(names) - REGRESSED_NAMES} more" if len(names) > REGRESSED_NAMES else ""
+    return names, f"These tests passed in an earlier round and fail now: {shown}{more}."
 
 
 def least_sure_lines(reply: str, content: list[dict] | None, n: int) -> tuple[list[int], str] | str:
@@ -759,8 +793,12 @@ def summarize(results: list[dict], attempts: int) -> dict:
         for key in ("all", r["lang"]):
             s = by_lang.setdefault(key, {"tasks": 0, **{f"pass@{k}": 0 for k in range(1, attempts + 1)},
                                          **{f"tests@{k}": 0.0 for k in range(1, attempts + 1)},
+                                         "final_pass": 0, "final_tests": 0.0,
                                          "capped": 0, "seconds": 0.0, "completion_tokens": 0})
             s["tasks"] += 1
+            # the file a run ends with; differs from pass@k when a run goes on after a pass (--probe-url)
+            s["final_pass"] += r["attempts"][-1]["passed"]
+            s["final_tests"] = round(s["final_tests"] + test_fraction(r["attempts"][-1]), 3)
             for k in range(1, attempts + 1):
                 s[f"pass@{k}"] += any(a["passed"] for a in r["attempts"][:k])
                 s[f"tests@{k}"] = round(s[f"tests@{k}"] + max(test_fraction(a) for a in r["attempts"][:k]), 3)
@@ -954,6 +992,9 @@ def main():
         tasks = [t for t in tasks if not fnmatch.fnmatch(t["id"], args.exclude)]
     if not tasks:
         parser.error("no tasks matched")
+    if args.probe_url and (unsupported := sorted({t["lang"] for t in tasks} - PROBE_FORMS.keys())):
+        parser.error(f"--probe-url supports {', '.join(PROBE_FORMS)} only; the selected tasks include "
+                     f"{', '.join(unsupported)}")
     if REPLAY and (missing := [t["id"] for t in tasks if t["id"] not in REPLAY]):
         parser.error(f"--replay-first has no result for {', '.join(missing)}")
 
@@ -984,7 +1025,7 @@ def main():
                     rescore_tools=tool_versions())
         out = src.with_name(f"{src.stem}-rescored.json")
         out.write_text(json.dumps(data, indent=1))
-        print_summary(data["summary"], out)
+        print_summary(data["summary"], out, final=bool(data["args"].get("probe_url")))
         return
 
     if not args.url:
@@ -1028,7 +1069,7 @@ def main():
     if logprobs_partial.exists():
         os.replace(logprobs_partial, out.with_name(f"{out.stem}-logprobs.jsonl"))
     partial.unlink(missing_ok=True)
-    print_summary(summary, out)
+    print_summary(summary, out, final=bool(args.probe_url))
 
 
 TOOL_COMMANDS = {"python3": ["python3", "--version"], "bash": ["bash", "--version"], "awk": ["awk", "-W", "version"],
@@ -1073,9 +1114,11 @@ def server_info(url: str, key: str | None) -> dict:
     return out
 
 
-def print_summary(summary: dict, out: Path):
+def print_summary(summary: dict, out: Path, final: bool = False):
+    """final: also print final_pass and final_tests (runs that go on after a pass)."""
+    keys = ("pass@", "tests@") + (("final_",) if final else ())
     for lang, s in summary.items():
-        passes = "  ".join(f"{k} {v}/{s['tasks']}" for k, v in s.items() if k.startswith(("pass@", "tests@")))
+        passes = "  ".join(f"{k} {v}/{s['tasks']}" for k, v in s.items() if k.startswith(keys))
         print(f"{lang:<8} {passes}  {s['seconds']} s  {s['completion_tokens']} tokens  {s['capped']} attempts capped")
     print(f"wrote {out}")
 
